@@ -1,0 +1,10 @@
+# Loopback-only override. Run the current checkout on the existing app image.
+services:
+  app-a:
+    volumes:
+      - ../src:/app/src:ro
+      - ../public:/app/public:ro
+  app-b:
+    volumes:
+      - ../src:/app/src:ro
+      - ../public:/app/public:ro

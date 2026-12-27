@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0b1b3a"/>
+      <stop offset="46%" stop-color="#1d4ed8"/>
+      <stop offset="82%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#bae6fd"/>
+    </linearGradient>
+    <radialGradient id="flood-glow-l" cx="15%" cy="22%" r="28%">
+      <stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.72"/>
+      <stop offset="40%" stop-color="#7dd3fc" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="flood-glow-r" cx="85%" cy="20%" r="30%">
+      <stop offset="0%" stop-color="#f0f9ff" stop-opacity="0.78"/>
+      <stop offset="38%" stop-color="#7dd3fc" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="stand-shadow" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="turf" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0e4a66"/>
+      <stop offset="48%" stop-color="#0b3650"/>
+      <stop offset="100%" stop-color="#082438"/>
+    </linearGradient>
+    <linearGradient id="pitch" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#cbd5e1"/>
+      <stop offset="100%" stop-color="#94a3b8"/>
+    </linearGradient>
+    <pattern id="crowd-upper" width="96" height="44" patternUnits="userSpaceOnUse">
+      <rect width="96" height="44" fill="#0f1c33"/>
+      <g stroke="#091224" stroke-width="1.2">
+        <path fill="#38bdf8" d="M3 22v-4a6 6 0 0 1 12 0v4m34 22v-5a6 6 0 0 1 12 0v5"/>
+        <path fill="#f43f5e" d="M18 22v-4a6 6 0 0 1 12 0v4m36 22v-5a6 6 0 0 1 12 0v5"/>
+        <path fill="#818cf8" d="M34 22v-4a6 6 0 0 1 12 0v4M6 44v-5a6 6 0 0 1 12 0v5"/>
+        <path fill="#f8fafc" d="M51 22v-4a6 6 0 0 1 12 0v4m20 22v-5a6 6 0 0 1 12 0v5"/>
+        <path fill="#2563eb" d="M68 22v-4a6 6 0 0 1 12 0v4m-58 22v-5a6 6 0 0 1 12 0v5"/>
+        <path fill="#c084fc" d="M82 22v-4a6 6 0 0 1 12 0v4"/>
+      </g>
+      <g fill="#f1d0b5">
+        <circle cx="9" cy="11" r="3.2"/><circle cx="40" cy="11" r="3.2"/><circle cx="74" cy="11" r="3.2"/>
+        <circle cx="28" cy="31" r="3.2"/><circle cx="55" cy="31" r="3.2"/><circle cx="89" cy="31" r="3.2"/>
+      </g>
+      <g fill="#a46952">
+        <circle cx="24" cy="11" r="3.2"/><circle cx="57" cy="11" r="3.2"/><circle cx="88" cy="11" r="3.2"/>
+        <circle cx="12" cy="31" r="3.2"/><circle cx="72" cy="31" r="3.2"/>
+      </g>
+    </pattern>
+    <pattern id="crowd-lower" width="84" height="40" patternUnits="userSpaceOnUse">
+      <rect width="84" height="40" fill="#172542"/>
+      <g stroke="#0b1326" stroke-width="1.2">
+        <path fill="#e11d48" d="M2 20v-4a6 6 0 0 1 12 0v4m32 20v-5a6 6 0 0 1 12 0v5"/>
+        <path fill="#38bdf8" d="M17 20v-4a6 6 0 0 1 12 0v4m33 20v-5a6 6 0 0 1 12 0v5"/>
+        <path fill="#6366f1" d="M33 20v-4a6 6 0 0 1 12 0v4M6 40v-5a6 6 0 0 1 12 0v5"/>
+        <path fill="#f1f5f9" d="M50 20v-4a6 6 0 0 1 12 0v4m-38 20v-5a6 6 0 0 1 12 0v5"/>
+        <path fill="#fb7185" d="M67 20v-4a6 6 0 0 1 12 0v4m-5 20v-5a6 6 0 0 1 12 0v5"/>
+      </g>
+      <g fill="#f1d0b5">
+        <circle cx="8" cy="10" r="3"/><circle cx="39" cy="10" r="3"/><circle cx="73" cy="10" r="3"/>
+        <circle cx="30" cy="28" r="3"/><circle cx="68" cy="28" r="3"/>
+      </g>
+      <g fill="#945944">
+        <circle cx="23" cy="10" r="3"/><circle cx="56" cy="10" r="3"/>
+        <circle cx="12" cy="28" r="3"/><circle cx="50" cy="28" r="3"/>
+      </g>
+    </pattern>
+  </defs>
+
+  <!-- Twilight Sky & Floodlight Glows -->
+  <rect width="1600" height="520" fill="url(#sky)"/>
+  <rect width="1600" height="520" fill="url(#flood-glow-l)"/>
+  <rect width="1600" height="520" fill="url(#flood-glow-r)"/>
+
+  <!-- Atmospheric Cloud Ribbons -->
+  <g fill="#e0f2fe" opacity="0.22">
+    <path d="M80 140a30 30 0 0 1 42-26 48 48 0 0 1 88 6 26 26 0 0 1 34 20Z"/>
+    <path d="M460 100a24 24 0 0 1 32-20 38 38 0 0 1 68 4 22 22 0 0 1 28 16Z"/>
+    <path d="M930 120a26 26 0 0 1 36-22 42 42 0 0 1 76 6 24 24 0 0 1 30 16Z"/>
+    <path d="M1350 205a24 24 0 0 1 32-20 38 38 0 0 1 68 4 22 22 0 0 1 28 16Z"/>
+  </g>
+
+  <!-- Floodlight Towers -->
+  <g stroke="#0f172a" stroke-width="4.5" fill="none">
+    <path d="M165 375V205m140 160V178m980 185V180m150 195V202"/>
+    <path d="M140 205h50m-45 14h40m-35 14h30M280 178h50m-45 14h40m-35 14h30M1260 180h50m-45 14h40m-35 14h30M1410 202h50m-45 14h40m-35 14h30"/>
+  </g>
+  <g fill="#f0f9ff" stroke="#38bdf8" stroke-width="2">
+    <rect x="135" y="182" width="60" height="26" rx="4"/>
+    <rect x="275" y="154" width="60" height="26" rx="4"/>
+    <rect x="1255" y="156" width="60" height="26" rx="4"/>
+    <rect x="1405" y="178" width="60" height="26" rx="4"/>
+  </g>
+
+  <!-- Stadium Pennant Flags -->
+  <g stroke="#0f172a" stroke-width="2.5">
+    <path d="M440 345v-55m360 40v-58m350 72v-55"/>
+    <path fill="#e11d48" d="M440 290l42 10-42 13z"/>
+    <path fill="#38bdf8" d="M800 272l46 11-46 13z"/>
+    <path fill="#818cf8" d="M1150 289l42 10-42 13z"/>
+  </g>
+
+  <!-- Stadium Roof & Sweeping Bowl -->
+  <path fill="url(#stand-shadow)" d="M0 370Q400 290 800 325t800-15v260H0Z"/>
+  <path fill="#e2e8f0" d="M0 348Q400 272 800 306t800-14v28Q1200 338 800 348T0 380Z"/>
+  <path fill="url(#crowd-upper)" d="M0 380Q400 305 800 340t800-14v92Q1200 434 800 442T0 472Z"/>
+  <!-- Mid Ribbon LED Fascia -->
+  <path fill="#2563eb" d="M0 468Q400 398 800 432t800-14v18Q1200 452 800 462T0 490Z"/>
+  <path fill="url(#crowd-lower)" d="M0 488Q400 420 800 454t800-14v110H0Z"/>
+  <!-- Boundary Advertising Boards -->
+  <path fill="#0b1326" d="M0 562Q400 508 800 526t800-10v44H0Z"/>
+  <path fill="#e11d48" d="M80 554q150-16 300-22v16q-150 6-300 22zm740-26q180 6 340 2v16q-160 4-340-2z"/>
+  <path fill="#38bdf8" d="M410 530q190-6 380-2v16q-190-4-380 2zm780 0q170-4 340-12v16q-170 8-340 12z"/>
+
+  <!-- Cool Twilight Outfield & Pitch -->
+  <path fill="url(#turf)" d="M0 562Q400 522 800 536t800-6v470H0Z"/>
+  <path fill="#145a7a" opacity="0.45" d="M0 645Q400 585 800 605t800-12v62Q1200 668 800 660T0 708Zm0 155Q400 725 800 745t800-15v78Q1200 830 800 822T0 875Z"/>
+  <path fill="none" stroke="#bae6fd" stroke-width="4" stroke-dasharray="14 10" opacity="0.72" d="M0 595Q400 545 800 562t800-8"/>
+  <ellipse cx="800" cy="835" rx="560" ry="118" fill="none" stroke="#7dd3fc" stroke-width="3" stroke-dasharray="10 12" opacity="0.48"/>
+
+  <!-- Central Pitch Strip -->
+  <path fill="url(#pitch)" opacity="0.72" d="M725 605h150l110 395H615Z"/>
+  <path fill="none" stroke="#f8fafc" stroke-width="3.5" opacity="0.82" d="M708 655h184M648 890h304"/>
+  <!-- Distant Stumps -->
+  <g stroke="#0f172a" stroke-width="2" fill="#f8fafc">
+    <rect x="786" y="616" width="4" height="32" rx="1"/>
+    <rect x="798" y="616" width="4" height="32" rx="1"/>
+    <rect x="810" y="616" width="4" height="32" rx="1"/>
+  </g>
+</svg>

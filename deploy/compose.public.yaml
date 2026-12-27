@@ -1,0 +1,7 @@
+services:
+  proxy:
+    environment:
+      DEMO_ADDRESS: "${DEMO_HOST:?Set the reviewed public demo hostname}"
+    ports: !override
+      - "80:80"
+      - "443:443"

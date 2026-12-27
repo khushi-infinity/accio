@@ -1,0 +1,27 @@
+{
+  "target": [
+    "http://127.0.0.1:17436"
+  ],
+  "clients": 50,
+  "instances": {
+    "app-a": 25,
+    "app-b": 25
+  },
+  "sequences": {
+    "first": 52,
+    "last": 63
+  },
+  "receipts": 600,
+  "upperBoundMs": {
+    "p50": 11,
+    "p95": 19,
+    "max": 21
+  },
+  "clockProbeRttMs": {
+    "http://127.0.0.1:17436": 1
+  },
+  "reconnects": 5,
+  "reconnectsMovedToOtherInstance": 4,
+  "thresholdMs": 1000,
+  "passed": true
+}

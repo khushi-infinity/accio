@@ -18,21 +18,7 @@ export function fault(status, message) {
 }
 
 export function createAuth(store) {
-  const attempts = new Map();
   const dummyHash = `${randomBytes(16).toString('hex')}:${randomBytes(64).toString('hex')}`;
-  function throttle(address) {
-    const now = Date.now();
-    if (attempts.size >= 4000) {
-      for (const [key, record] of attempts) if (record.until <= now) attempts.delete(key);
-      if (attempts.size >= 4000 && !attempts.has(address)) throw fault(429, 'Too many authentication requests. Try again shortly.');
-    }
-    let entry = attempts.get(address);
-    if (!entry || entry.until <= now) {
-      entry = { count: 0, until: now + 60_000 };
-      attempts.set(address, entry);
-    }
-    if (++entry.count > 20) throw fault(429, 'Too many authentication attempts. Try again in a minute.');
-  }
 
   async function createUser({ email, password, name }, role) {
     email = normalizeEmail(email);
@@ -63,7 +49,6 @@ export function createAuth(store) {
 
   return {
     viewer,
-    throttle,
     async signup(data) { return issue(await createUser(data, 'fan')); },
     async login({ email, password }) {
       if (!validPassword(password)) throw fault(401, 'Email or password is incorrect.');
@@ -83,7 +68,10 @@ export function createAuth(store) {
       const existing = store.get('SELECT role FROM users WHERE email = ?', normalizeEmail(email));
       if (existing?.role === 'admin') return;
       if (existing) throw new Error('ADMIN_EMAIL already belongs to a fan. Choose a different address.');
-      await createUser({ email, password, name: 'Match Admin' }, 'admin');
+      try { await createUser({ email, password, name: 'Match Admin' }, 'admin'); }
+      catch (error) {
+        if (error.status !== 409 || store.get('SELECT role FROM users WHERE email = ?', normalizeEmail(email))?.role !== 'admin') throw error;
+      }
     }
   };
 }

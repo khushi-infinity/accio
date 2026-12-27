@@ -1,0 +1,15 @@
+{
+	admin off
+}
+
+{$DEMO_ADDRESS:127.0.0.1:8080} {
+	respond /metrics 404
+	reverse_proxy {$DEMO_UPSTREAMS:app-a:3000 app-b:3000} {
+		lb_policy round_robin
+		health_uri /api/health
+		health_interval 5s
+		health_timeout 2s
+		lb_try_duration 1s
+		stream_close_delay 30s
+	}
+}

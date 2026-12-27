@@ -1,0 +1,87 @@
+name: krikbuzz-demo
+
+x-gateway: &gateway
+  image: krikbuzz-demo:local
+  build:
+    context: ..
+  restart: unless-stopped
+  networks: [default, broker]
+  volumes:
+    - match-data:/app/data
+  healthcheck:
+    test:
+      - CMD
+      - node
+      - -e
+      - "fetch('http://127.0.0.1:3000/api/health').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"
+    interval: 10s
+    timeout: 3s
+    retries: 3
+  environment: &gateway-env
+    DB_PATH: /app/data/krikbuzz.sqlite
+    PORT: "3000"
+    REDIS_URL: redis://redis:6379
+    TRUST_PROXY: "1"
+    ADMIN_EMAIL: ${DEMO_ADMIN_EMAIL:-}
+    ADMIN_PASSWORD: ${DEMO_ADMIN_PASSWORD:-}
+    LLM_BASE_URL: ${DEMO_LLM_BASE_URL:-}
+    LLM_MODEL: ${DEMO_LLM_MODEL:-}
+    LLM_API_KEY: ${DEMO_LLM_API_KEY:-}
+
+services:
+  app-a:
+    <<: *gateway
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      <<: *gateway-env
+      INSTANCE_ID: app-a
+      SIMULATOR: "1"
+  app-b:
+    <<: *gateway
+    depends_on:
+      app-a:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      <<: *gateway-env
+      INSTANCE_ID: app-b
+      SIMULATOR: "0"
+      SIMULATOR_STANDBY: "1"
+  redis:
+    image: redis:7.4.8-alpine
+    restart: unless-stopped
+    networks: [broker]
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--protected-mode", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 2s
+      retries: 10
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      app-a:
+        condition: service_healthy
+      app-b:
+        condition: service_healthy
+    environment:
+      DEMO_ADDRESS: ":80"
+    ports:
+      - "127.0.0.1:${PREVIEW_PORT:-8080}:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - proxy-data:/data
+      - proxy-config:/config
+
+volumes:
+  match-data:
+  proxy-data:
+  proxy-config:
+
+networks:
+  broker:
+    internal: true

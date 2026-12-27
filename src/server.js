@@ -1,9 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { openStore, readBall } from './store.js';
 import { createAuth, fault } from './auth.js';
+import { createFanout } from './fanout.js';
+import { createMetrics } from './metrics.js';
+import { limitRequests } from './limits.js';
 import { commentaryChoices, createAI } from './ai.js';
 import { applyDelivery, buckets, inningsHighlights, match, nextPrediction, predictionPoints, scorecard, simulatedDelivery } from './cricket.js';
 
@@ -13,6 +17,8 @@ const files = new Map([
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/stadium.jpg', ['stadium.jpg', 'image/jpeg']],
+  ['/stadium-bg.svg', ['stadium-bg.svg', 'image/svg+xml']],
+  ['/matchday.svg', ['matchday.svg', 'image/svg+xml']],
   ['/icon.svg', ['icon.svg', 'image/svg+xml']],
   ['/icon.png', ['icon.png', 'image/png']],
   ['/manifest.webmanifest', ['manifest.webmanifest', 'application/manifest+json']],
@@ -57,17 +63,27 @@ function json(response, status, data) {
 
 export async function createApp({
   dbPath = ':memory:', intervalMs = 2800, seed = true, ai = createAI(),
-  adminEmail, adminPassword, random = Math.random, trustProxy = false
+  adminEmail, adminPassword, random = Math.random, trustProxy = false, redisUrl, redisChannel,
+  pollMs = 250, instanceId = 'local', commentaryWorker = true
 } = {}) {
+  if (!/^[a-zA-Z0-9_-]{1,40}$/.test(instanceId)) throw new Error('INSTANCE_ID must be 1–40 letters, numbers, underscores or hyphens.');
   const store = openStore(dbPath);
   const auth = createAuth(store);
   try { await auth.bootstrap(adminEmail, adminPassword); }
   catch (error) { store.close(); throw error; }
   const hub = new WebSocketServer({ noServer: true, maxPayload: 1024, perMessageDeflate: false });
-  const record = store.get("SELECT seq,state FROM match_state WHERE id='demo'");
-  let seq = record?.seq ?? 0;
-  let state = record ? JSON.parse(record.state) : null;
+  const metrics = createMetrics();
   let closed = false;
+
+  function current() {
+    const row = store.get("SELECT seq,state FROM match_state WHERE id='demo'");
+    return { seq: row?.seq ?? 0, state: row ? JSON.parse(row.state) : null };
+  }
+
+  function address(request) {
+    const proxyAddress = trustProxy ? request.headers['x-forwarded-for']?.split(',').at(-1)?.trim() : null;
+    return (proxyAddress || request.socket.remoteAddress || 'unknown').slice(0, 100);
+  }
 
   function leaderboard() {
     return store.all(`SELECT users.id AS userId, users.name, SUM(predictions.points) AS points, COUNT(*) AS predictions
@@ -78,7 +94,7 @@ export async function createApp({
 
   function viewerPredictions(userId) {
     return store.all(`SELECT innings, over, bucket, points FROM predictions WHERE user_id=? AND innings >= ?
-      ORDER BY innings DESC, over DESC`, userId, Math.max(1, (state?.innings ?? 1) - 1));
+      ORDER BY innings DESC, over DESC`, userId, Math.max(1, (current().state?.innings ?? 1) - 1));
   }
 
   function latestSummary() {
@@ -89,6 +105,7 @@ export async function createApp({
   function send(socket, payload) {
     if (socket.readyState !== WebSocket.OPEN) return false;
     if (socket.bufferedAmount > 1024 * 1024) {
+      metrics.increment('ws_backpressure_disconnects_total');
       socket.terminate();
       return false;
     }
@@ -96,94 +113,166 @@ export async function createApp({
     return true;
   }
 
-  function broadcast(event, includeReplaying = false) {
+  function dispatch(event, eventId) {
     const payload = JSON.stringify(event);
+    let sent = 0;
     for (const socket of hub.clients) {
-      if (socket.live || includeReplaying) send(socket, payload);
+      if (!socket.live || eventId <= socket.eventCursor) continue;
+      if (send(socket, payload)) sent++;
+    }
+    if (event.type === 'ball' && sent) {
+      metrics.increment('ws_live_deliveries_total', sent);
+      metrics.observe('ws_dispatch_lag_ms', Math.max(0, Date.now() - event.at));
     }
   }
 
-  const commentaryQueue = [];
-  let commentaryWorkers = 0;
+  const fanout = createFanout({ store, redisUrl, channel: redisChannel, pollMs, dispatch, metrics });
+  const useWorker = ai.enabled && commentaryWorker;
+  let activeJobs = 0;
+
   function pumpCommentary() {
-    while (!closed && commentaryWorkers < 4 && commentaryQueue.length) {
-      const ball = commentaryQueue.shift();
-      commentaryWorkers++;
+    if (!useWorker || closed || activeJobs >= 4) return;
+    const jobs = store.transaction(() => {
+      const now = Date.now();
+      const rows = store.all(`SELECT balls.*, COALESCE(commentary_retries.attempts,0) AS retries
+        FROM balls LEFT JOIN commentary_claims ON balls.seq=commentary_claims.seq
+        LEFT JOIN commentary_retries ON balls.seq=commentary_retries.seq
+        WHERE balls.source IS NULL AND (commentary_claims.until IS NULL OR commentary_claims.until <= ?)
+          AND (commentary_retries.due_at IS NULL OR commentary_retries.due_at <= ?)
+        ORDER BY balls.seq LIMIT ?`, now, now, 4 - activeJobs);
+      return rows.map(row => {
+        const claim = randomUUID();
+        store.run(`INSERT INTO commentary_claims VALUES (?,?,?) ON CONFLICT(seq)
+          DO UPDATE SET owner=excluded.owner,until=excluded.until`, row.seq, claim, now + 15_000);
+        return { ball: readBall(row), claim, retries: row.retries };
+      });
+    });
+
+    for (const { ball, claim, retries } of jobs) {
+      activeJobs++;
+      const started = performance.now();
       Promise.resolve().then(() => ai.commentary(ball))
         .catch(() => ({ text: commentaryChoices(ball)[0], source: 'local' }))
-        .then(({ text, source }) => {
+        .then(({ text, source, retryAt }) => {
           if (closed) return;
-          store.run('UPDATE balls SET commentary=?,source=? WHERE seq=?', text, source, ball.seq);
-          broadcast({ type: 'commentary', matchId: match.id, seq: ball.seq, commentary: text, commentarySource: source }, true);
+          const result = store.transaction(() => {
+            const removed = store.run('DELETE FROM commentary_claims WHERE seq=? AND owner=?', ball.seq, claim);
+            if (!removed.changes) return 'lost';
+            if (retryAt && retries < 2) {
+              store.run(`INSERT INTO commentary_retries (seq,attempts,due_at) VALUES (?,?,?)
+                ON CONFLICT(seq) DO UPDATE SET attempts=excluded.attempts,due_at=excluded.due_at`,
+              ball.seq, retries + 1, Math.max(Date.now() + 500, retryAt));
+              return 'retry';
+            }
+            store.run('DELETE FROM commentary_retries WHERE seq=?', ball.seq);
+            store.run('UPDATE balls SET commentary=?,source=? WHERE seq=?', text, source, ball.seq);
+            fanout.append({ type: 'commentary', matchId: match.id, seq: ball.seq, commentary: text, commentarySource: source });
+            return 'saved';
+          });
+          if (result === 'retry') metrics.increment('commentary_retries_total');
+          if (result === 'saved') {
+            metrics.increment(source === 'ai' ? 'commentary_model_total' : 'commentary_fallback_total');
+            fanout.notify();
+          }
         })
         .catch(error => console.error('Could not save commentary', error.message))
-        .finally(() => { commentaryWorkers--; pumpCommentary(); });
+        .finally(() => {
+          metrics.observe('commentary_job_ms', performance.now() - started);
+          activeJobs--;
+          wakeCommentary();
+        });
     }
   }
 
-  function deliver(delivery = simulatedDelivery(random), { history = false, at = Date.now() } = {}) {
-    const { state: updated, ball } = applyDelivery(state, delivery, seq + 1, at);
-    let ranked = null;
+  let commentaryScheduled = false;
+  function wakeCommentary() {
+    if (!useWorker || closed || commentaryScheduled) return;
+    commentaryScheduled = true;
+    setImmediate(() => {
+      commentaryScheduled = false;
+      try { pumpCommentary(); }
+      catch (error) { console.error('Commentary queue read failed', error.message); }
+    });
+  }
+
+  function deliver(delivery, { history = false, at, expectedSeq, automatic = false } = {}) {
+    const started = performance.now();
     let summary = null;
-    const initialLine = commentaryChoices(ball)[ball.seq % 3];
-    store.transaction(() => {
+    const ball = store.transaction(() => {
+      const timestamp = at ?? Date.now();
+      if (automatic) {
+        const claimed = store.run(`UPDATE simulator_schedule SET due_at=?,last_instance=?
+          WHERE id='demo' AND due_at<=?`, timestamp + intervalMs, instanceId, timestamp);
+        if (!claimed.changes) return null;
+      }
+      const { seq, state } = current();
+      if (expectedSeq !== undefined && seq !== expectedSeq) return null;
+      const { state: updated, ball } = applyDelivery(state, delivery ?? simulatedDelivery(random), seq + 1, timestamp);
+      const initialLine = commentaryChoices(ball)[ball.seq % 3];
       store.run('INSERT INTO balls (seq,innings,payload,commentary,source) VALUES (?,?,?,?,?)',
-        ball.seq, ball.innings, JSON.stringify(ball), initialLine, !ai.enabled ? 'local' : null);
+        ball.seq, ball.innings, JSON.stringify(ball), initialLine, ai.enabled ? null : 'local');
       store.run(`INSERT INTO match_state VALUES ('demo',?,?) ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,state=excluded.state`,
         ball.seq, JSON.stringify(updated));
+      fanout.append(ball);
       if (ball.overResult !== null) {
         const result = store.run(`UPDATE predictions SET points=CASE bucket WHEN '0-5' THEN ? WHEN '6-10' THEN ? ELSE ? END
           WHERE innings=? AND over=? AND points IS NULL`,
         ...buckets.map(bucket => predictionPoints(bucket, ball.overResult)), ball.innings, ball.over);
-        if (result.changes) ranked = leaderboard();
+        if (result.changes) fanout.append({ type: 'leaderboard', leaderboard: leaderboard() });
       }
       if (updated.ended) {
         store.run('DELETE FROM predictions WHERE innings=? AND over>? AND points IS NULL', ball.innings, ball.over);
         summary = { innings: updated.innings, highlights: inningsHighlights(updated) };
         store.run('INSERT INTO summaries VALUES (?,?)', summary.innings, JSON.stringify(summary.highlights));
+        fanout.append({ type: 'summary', summary });
       }
+      return { ...ball, commentary: initialLine, commentarySource: ai.enabled ? null : 'local' };
     });
-    state = updated;
-    seq = ball.seq;
-    ball.commentary = initialLine;
-    ball.commentarySource = !ai.enabled ? 'local' : null;
-    broadcast(ball);
-    if (ranked) broadcast({ type: 'leaderboard', leaderboard: ranked });
-    if (summary) {
-      broadcast({ type: 'summary', summary });
-      if (ai.enabled && !history) {
-        ai.summarize(summary.highlights).then(({ text: highlights, source }) => {
-          if (closed || source !== 'ai') return;
+    if (!ball) return null;
+    metrics.observe('ball_commit_ms', performance.now() - started);
+    metrics.increment('balls_committed_total');
+    if (automatic) metrics.increment('simulator_deliveries_total');
+    if (!history) {
+      fanout.notify();
+      wakeCommentary();
+    }
+    // Optional summary enrichment uses the same grounded resolver as commentary.
+    if (summary && ai.enabled && !history) {
+      ai.summarize(summary.highlights).then(({ text: highlights, source }) => {
+        if (closed || source !== 'ai') return;
+        store.transaction(() => {
           store.run('UPDATE summaries SET highlights=? WHERE innings=?', JSON.stringify(highlights), summary.innings);
           if (latestSummary()?.innings === summary.innings) {
-            broadcast({ type: 'summary', summary: { innings: summary.innings, highlights } });
+            fanout.append({ type: 'summary', summary: { innings: summary.innings, highlights } });
           }
-        }).catch(error => console.error('Could not enrich innings highlights', error.message));
-      }
-    }
-    if (ai.enabled && !history) {
-      commentaryQueue.push(ball);
-      pumpCommentary();
+        });
+        fanout.notify();
+      }).catch(error => console.error('Could not enrich innings highlights', error.message));
     }
     return ball;
   }
 
-  if (seed && !seq) {
+  if (seed && !current().seq) {
     const opening = [0,4,1,0,4,1,1,0,2,4,0,1,6,0,1,2,0,4,1,2,0,'W',4,0,1,4,0,6,1,2,4,1,0,1,2,1,0,4,1,0,1,6,2,4];
     opening.forEach((mark, index) => deliver(mark === 'W' ? { batRuns: 0, wicket: true } : { batRuns: mark },
-      { history: true, at: Date.now() - (opening.length - index) * 2800 }));
+      { history: true, expectedSeq: index, at: Date.now() - (opening.length - index) * 2800 }));
+    fanout.notify();
   }
-  if (ai.enabled) {
-    for (const row of store.all('SELECT * FROM balls WHERE source IS NULL ORDER BY seq')) commentaryQueue.push(readBall(row));
-    pumpCommentary();
-  }
+  const workerPoll = useWorker ? setInterval(wakeCommentary, 500).unref() : null;
+  wakeCommentary();
 
   function snapshot() {
-    const recent = store.all('SELECT * FROM balls ORDER BY seq DESC LIMIT 24').reverse().map(readBall);
-    return {
-      match, seq, balls: recent, scorecard: scorecard(state), prediction: nextPrediction(state), leaderboard: leaderboard(),
-      chat: store.all(chatHistorySql).reverse(), summary: latestSummary()
-    };
+    return store.transaction(() => {
+      const { seq, state } = current();
+      return {
+        match, seq, balls: recentBalls(), scorecard: scorecard(state), prediction: nextPrediction(state), leaderboard: leaderboard(),
+        chat: store.all(chatHistorySql).reverse(), summary: latestSummary()
+      };
+    }, { readOnly: true });
+  }
+
+  function recentBalls() {
+    return store.all('SELECT * FROM balls ORDER BY seq DESC LIMIT 24').reverse().map(readBall);
   }
 
   function makePrediction(user, data) {
@@ -191,12 +280,14 @@ export async function createApp({
     if (!Number.isSafeInteger(innings) || innings < 1 || !Number.isInteger(over) || over < 1 || over > 20 || !buckets.includes(bucket)) {
       throw fault(400, 'Choose a valid innings, over and runs bucket.');
     }
-    const next = nextPrediction(state);
-    if (innings < next.innings || (innings === next.innings && over < next.over)) throw fault(409, 'That over is locked because it has started or the innings ended.');
-    if (innings !== next.innings || over !== next.over) throw fault(409, `Predictions are open for innings ${next.innings}, over ${next.over}.`);
-    const inserted = store.run('INSERT OR IGNORE INTO predictions (user_id, innings, over, bucket) VALUES (?,?,?,?)', user.id, innings, over, bucket);
-    if (!inserted.changes) throw fault(409, 'You already have a prediction for that over.');
-    return { innings, over, bucket, points: null };
+    return store.transaction(() => {
+      const next = nextPrediction(current().state);
+      if (innings < next.innings || (innings === next.innings && over < next.over)) throw fault(409, 'That over is locked because it has started or the innings ended.');
+      if (innings !== next.innings || over !== next.over) throw fault(409, `Predictions are open for innings ${next.innings}, over ${next.over}.`);
+      const inserted = store.run('INSERT OR IGNORE INTO predictions (user_id, innings, over, bucket) VALUES (?,?,?,?)', user.id, innings, over, bucket);
+      if (!inserted.changes) throw fault(409, 'You already have a prediction for that over.');
+      return { innings, over, bucket, points: null };
+    });
   }
 
   async function postChat(user, data) {
@@ -210,12 +301,23 @@ export async function createApp({
       store.run('INSERT INTO chat_attempts VALUES (?,?)', user.id, now);
     });
     const verdict = await ai.moderate(text);
-    if (verdict === null) throw fault(503, 'Chat moderation is temporarily unavailable. Try again shortly.');
-    if (!verdict) throw fault(422, 'That message was blocked. Keep the conversation respectful.');
-    const at = Date.now();
-    const id = Number(store.run('INSERT INTO chat (user_id,text,at) VALUES (?,?,?)', user.id, text, at).lastInsertRowid);
-    const message = { id, userId: user.id, name: user.name, text, at };
-    broadcast({ type: 'chat', message });
+    if (verdict === null) {
+      metrics.increment('chat_moderation_unavailable_total');
+      throw fault(503, 'Chat moderation is temporarily unavailable. Try again shortly.');
+    }
+    if (!verdict) {
+      metrics.increment('chat_blocked_total');
+      throw fault(422, 'That message was blocked. Keep the conversation respectful.');
+    }
+    const message = store.transaction(() => {
+      const at = Date.now();
+      const id = Number(store.run('INSERT INTO chat (user_id,text,at) VALUES (?,?,?)', user.id, text, at).lastInsertRowid);
+      const message = { id, userId: user.id, name: user.name, text, at };
+      fanout.append({ type: 'chat', message });
+      return message;
+    });
+    metrics.increment('chat_accepted_total');
+    fanout.notify();
     return message;
   }
 
@@ -233,15 +335,34 @@ export async function createApp({
       return response.end(method === 'HEAD' ? undefined : content);
     }
     if (method === 'GET' && pathname === '/api/health') return json(response, 200, { status: 'ok' });
-    if (method === 'GET' && pathname === '/api/matches') return json(response, 200, { matches: [{ ...match, score: state?.score ?? null, seq }] });
+    if (method === 'GET' && pathname === '/api/ready') {
+      const { seq } = current();
+      const schedule = store.get("SELECT due_at, last_instance FROM simulator_schedule WHERE id='demo'");
+      return json(response, 200, {
+        status: 'ready', instanceId, seq, redis: redisUrl ? fanout.ready() : null, now: Date.now(),
+        simulator: { enabled: intervalMs > 0, nextDueAt: schedule?.due_at ?? null, lastInstance: schedule?.last_instance ?? null }
+      });
+    }
+    if (method === 'GET' && pathname === '/metrics') {
+      const { seq } = current();
+      const pending = store.get('SELECT COUNT(*) AS count FROM balls WHERE source IS NULL').count;
+      response.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', 'Cache-Control': 'no-store' });
+      return response.end(metrics.render({
+        ball_seq: seq, ws_connections: hub.clients.size, redis_ready: Number(fanout.ready()),
+        fanout_pending: fanout.lag(), commentary_pending: pending
+      }));
+    }
+    if (method === 'GET' && pathname === '/api/matches') {
+      const { seq, state } = current();
+      return json(response, 200, { matches: [{ ...match, score: state?.score ?? null, seq }] });
+    }
     if (pathname === '/api/auth/me' && method === 'GET') return json(response, 200, { user: auth.viewer(request, true) });
     if (pathname === '/api/auth/logout' && method === 'POST') {
       auth.logout(request);
       return json(response, 200, { ok: true });
     }
     if (method === 'POST' && ['/api/auth/signup', '/api/auth/login'].includes(pathname)) {
-      const address = trustProxy ? request.headers['x-forwarded-for']?.split(',').at(-1)?.trim() || request.socket.remoteAddress : request.socket.remoteAddress;
-      auth.throttle(address);
+      limitRequests(store, 'auth', address(request), 20);
       const data = await body(request);
       return pathname.endsWith('/signup') ? json(response, 201, await auth.signup(data)) : json(response, 200, await auth.login(data));
     }
@@ -265,9 +386,16 @@ export async function createApp({
         const data = await body(request);
         const question = typeof data.question === 'string' ? data.question.trim() : '';
         if (!question || question.length > 300) throw fault(400, 'Enter a question between 1 and 300 characters.');
-        const last = store.get('SELECT * FROM balls ORDER BY seq DESC LIMIT 1');
-        const card = state && { ...scorecard(state), lastBall: last ? readBall(last) : null };
-        return json(response, 200, { answer: await ai.ask(question, card) });
+        limitRequests(store, 'ask', address(request), 12);
+        const card = store.transaction(() => {
+          const { state } = current();
+          const last = store.get('SELECT * FROM balls ORDER BY seq DESC LIMIT 1');
+          return state && { ...scorecard(state), lastBall: last ? readBall(last) : null };
+        }, { readOnly: true });
+        const started = performance.now();
+        const answer = await ai.ask(question, card);
+        metrics.observe('ask_ms', performance.now() - started);
+        return json(response, 200, { answer });
       }
       if (route === 'simulate') {
         if (auth.viewer(request, true).role !== 'admin') throw fault(403, 'Only an admin can simulate a delivery.');
@@ -278,6 +406,8 @@ export async function createApp({
   }
 
   const server = createServer((request, response) => {
+    response.setHeader('X-Krikbuzz-Instance', instanceId);
+    response.once('finish', () => metrics.increment(`http_${Math.floor(response.statusCode / 100)}xx_total`));
     handle(request, response).catch(error => {
       if (!error.status) console.error(error);
       if (!response.headersSent && !response.destroyed) json(response, error.status ?? 500, { error: error.status ? error.message : 'Something went wrong. Please try again.' });
@@ -286,6 +416,7 @@ export async function createApp({
   server.requestTimeout = 15_000;
   server.headersTimeout = 10_000;
 
+  hub.on('headers', headers => headers.push(`X-Krikbuzz-Instance: ${instanceId}`));
   server.on('upgrade', (request, socket, head) => {
     try {
       const url = new URL(request.url, 'http://localhost');
@@ -296,23 +427,39 @@ export async function createApp({
         connection.alive = true;
         connection.on('error', () => connection.terminate());
         connection.on('pong', () => { connection.alive = true; });
-        let cursor = Math.min(seq, since);
+        let cursor = Math.min(current().seq, since);
+        const started = performance.now();
         function replay() {
           if (closed || connection.readyState !== WebSocket.OPEN) return;
-          const rows = store.all('SELECT * FROM balls WHERE seq>? ORDER BY seq LIMIT 128', cursor);
-          for (const row of rows) {
-            if (!send(connection, JSON.stringify(readBall(row)))) return;
-            cursor = row.seq;
+          try {
+            const rows = store.all('SELECT * FROM balls WHERE seq>? ORDER BY seq LIMIT 128', cursor);
+            for (const row of rows) {
+              if (!send(connection, JSON.stringify(readBall(row)))) return;
+              cursor = row.seq;
+            }
+            metrics.increment('ws_replayed_balls_total', rows.length);
+            const ready = store.transaction(() => {
+              const { seq, state } = current();
+              if (cursor !== seq) return null;
+              return {
+                watermark: fanout.highWater(),
+                payload: { type: 'ready', seq, instanceId, scorecard: scorecard(state), prediction: nextPrediction(state),
+                  leaderboard: leaderboard(), chat: store.all(chatHistorySql).reverse(), summary: latestSummary(),
+                  commentary: recentBalls().map(({ seq, commentary, commentarySource }) => ({ seq, commentary, commentarySource })) }
+              };
+            }, { readOnly: true });
+            if (!ready) {
+              setImmediate(replay);
+              return;
+            }
+            connection.eventCursor = ready.watermark;
+            connection.live = true;
+            send(connection, JSON.stringify(ready.payload));
+            metrics.observe('ws_replay_ms', performance.now() - started);
+          } catch (error) {
+            metrics.increment('ws_replay_errors_total');
+            connection.close(1011, 'Replay failed');
           }
-          if (cursor < seq) {
-            setImmediate(replay);
-            return;
-          }
-          connection.live = true;
-          send(connection, JSON.stringify({
-            type: 'ready', seq, scorecard: scorecard(state), prediction: nextPrediction(state),
-            leaderboard: leaderboard(), chat: store.all(chatHistorySql).reverse(), summary: latestSummary()
-          }));
         }
         replay();
       });
@@ -328,9 +475,20 @@ export async function createApp({
       connection.ping();
     }
   }, 25_000).unref();
-  const timer = intervalMs > 0 ? setInterval(() => {
-    try { deliver(); } catch (error) { console.error('Simulator could not save a delivery', error.message); }
-  }, intervalMs).unref() : null;
+  let timer;
+  if (intervalMs > 0) {
+    store.run("INSERT OR IGNORE INTO simulator_schedule (id,due_at) VALUES ('demo',?)", Date.now() + intervalMs);
+    const pollInterval = Math.min(100, Math.max(5, Math.floor(intervalMs / 5)));
+    timer = setInterval(() => {
+      try {
+        const { due_at } = store.get("SELECT due_at FROM simulator_schedule WHERE id='demo'");
+        if (due_at <= Date.now()) deliver(undefined, { automatic: true });
+      } catch (error) {
+        metrics.increment('simulator_errors_total');
+        console.error('Simulator could not save a delivery', error.message);
+      }
+    }, pollInterval).unref();
+  }
 
   return {
     server,
@@ -340,6 +498,9 @@ export async function createApp({
       closed = true;
       clearInterval(timer);
       clearInterval(pulse);
+      clearInterval(workerPoll);
+      fanout.close();
+      metrics.close();
       for (const connection of hub.clients) connection.terminate();
       hub.close();
       await new Promise(resolve => server.close(resolve));
@@ -353,6 +514,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const app = await createApp({
     dbPath: env.DB_PATH ?? './data/krikbuzz.sqlite',
     adminEmail: env.ADMIN_EMAIL, adminPassword: env.ADMIN_PASSWORD, trustProxy: env.TRUST_PROXY === '1',
+    intervalMs: env.SIMULATOR !== '0' || env.SIMULATOR_STANDBY === '1' ? 2800 : 0,
+    seed: env.SIMULATOR !== '0',
+    redisUrl: env.REDIS_URL, redisChannel: env.REDIS_CHANNEL, instanceId: env.INSTANCE_ID ?? 'local',
     ai: createAI({
       baseUrl: env.LLM_BASE_URL ?? (env.LLM_API_KEY ? 'https://api.openai.com/v1' : undefined),
       apiKey: env.LLM_API_KEY, model: env.LLM_MODEL ?? (env.LLM_API_KEY ? 'gpt-4o-mini' : undefined)

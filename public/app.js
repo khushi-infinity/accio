@@ -77,7 +77,9 @@ function connection(state) {
     ? 'Live connection lost. Showing the last available score while we reconnect.'
     : 'The match is temporarily unavailable. Reconnecting…';
   document.querySelector('.live-feed').replaceChildren(make('i'), document.createTextNode(state === 'live' ? ' Live feed' : state === 'catching' ? ' Catching up' : ' Last update'));
-  document.querySelector('.on-air').replaceChildren(make('i'), document.createTextNode(state === 'live' ? ' LIVE' : state === 'catching' ? ' SYNCING' : ' OFFLINE'));
+  const broadcast = document.querySelector('.on-air');
+  broadcast.dataset.state = state;
+  broadcast.replaceChildren(make('i'), document.createTextNode(state === 'live' ? 'Simulation live' : state === 'catching' ? 'Syncing demo' : 'Demo offline'));
   scheduleRender();
 }
 
@@ -121,9 +123,13 @@ function renderFeed() {
     return;
   }
   const fragment = document.createDocumentFragment();
-  for (const ball of balls.slice(-12).reverse()) {
+  const visible = balls.slice(-12).reverse();
+  for (const [index, ball] of visible.entries()) {
     const row = make('article', undefined, 'feed-row');
     row.dataset.seq = ball.seq;
+    row.dataset.moment = markClass(ball.mark);
+    if (index === 0) row.classList.add('is-latest');
+    else if (ball.innings !== visible[index - 1].innings || ball.over !== visible[index - 1].over) row.classList.add('over-break');
     const label = make('span', ball.label, 'ball-index');
     label.title = `Innings ${ball.innings}, delivery ${ball.seq}`;
     const detail = make('div');
@@ -339,6 +345,10 @@ function connect() {
       loaded = true;
       retryDelay = 600;
       scorecard = event.scorecard;
+      for (const line of event.commentary ?? []) {
+        const ball = balls.find(item => item.seq === line.seq);
+        if (ball) Object.assign(ball, line);
+      }
       prediction = event.prediction;
       leaderboard = event.leaderboard;
       chat = event.chat;
@@ -552,6 +562,45 @@ if ('Notification' in window && 'serviceWorker' in navigator) {
     renderAlerts();
   });
 }
+
+let openDrawerName = null;
+let lastDrawerTrigger = null;
+const drawerTriggers = () => [...document.querySelectorAll('[data-drawer-open]')];
+
+function setDrawerState(name, trigger) {
+  for (const button of drawerTriggers()) {
+    button.setAttribute('aria-expanded', String(button.dataset.drawerOpen === name));
+  }
+  for (const drawer of document.querySelectorAll('.drawer')) {
+    drawer.hidden = drawer.id !== `drawer-${name}`;
+  }
+  $('drawer-backdrop').hidden = !name;
+  openDrawerName = name;
+  if (name) {
+    lastDrawerTrigger = trigger ?? document.activeElement;
+    document.body.style.overflow = 'hidden';
+    const target = $(`drawer-${name}`);
+    (target.querySelector('input:not([type="radio"]), button[data-drawer-close]') ?? target).focus();
+  } else {
+    document.body.style.overflow = '';
+    if (lastDrawerTrigger?.focus) lastDrawerTrigger.focus();
+    lastDrawerTrigger = null;
+  }
+}
+
+for (const button of drawerTriggers()) {
+  button.addEventListener('click', () => {
+    const next = button.dataset.drawerOpen;
+    setDrawerState(openDrawerName === next ? null : next, button);
+  });
+}
+for (const button of document.querySelectorAll('[data-drawer-close]')) {
+  button.addEventListener('click', () => setDrawerState(null));
+}
+$('drawer-backdrop').addEventListener('click', () => setDrawerState(null));
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && openDrawerName && !$('auth-dialog').open) setDrawerState(null);
+});
 
 const tabs = [$('tab-feed'), $('tab-score')];
 function selectTab(tab) {

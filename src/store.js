@@ -6,8 +6,9 @@ export function openStore(path) {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec(`
-    PRAGMA journal_mode = WAL;
     PRAGMA busy_timeout = 5000;
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = FULL;
     PRAGMA foreign_keys = ON;
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
@@ -23,6 +24,26 @@ export function openStore(path) {
     CREATE TABLE IF NOT EXISTS match_state (
       id TEXT PRIMARY KEY, seq INTEGER NOT NULL, state TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS simulator_schedule (
+      id TEXT PRIMARY KEY, due_at INTEGER NOT NULL, last_instance TEXT
+    );
+    CREATE TABLE IF NOT EXISTS commentary_retries (
+      seq INTEGER PRIMARY KEY REFERENCES balls(seq), attempts INTEGER NOT NULL, due_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS fanout (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ball_seq INTEGER REFERENCES balls(seq), payload TEXT,
+      CHECK ((ball_seq IS NULL) != (payload IS NULL))
+    );
+    CREATE TABLE IF NOT EXISTS commentary_claims (
+      seq INTEGER PRIMARY KEY REFERENCES balls(seq), owner TEXT NOT NULL, until INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS balls_pending_commentary ON balls(seq) WHERE source IS NULL;
+    CREATE TABLE IF NOT EXISTS request_limits (
+      scope TEXT NOT NULL, identity TEXT NOT NULL, window INTEGER NOT NULL, count INTEGER NOT NULL,
+      PRIMARY KEY(scope, identity)
+    );
+    CREATE INDEX IF NOT EXISTS request_limits_window ON request_limits(window);
     CREATE TABLE IF NOT EXISTS summaries (
       innings INTEGER PRIMARY KEY, highlights TEXT NOT NULL
     );
@@ -50,8 +71,8 @@ export function openStore(path) {
     get: (sql, ...params) => statement(sql).get(...params),
     all: (sql, ...params) => statement(sql).all(...params),
     run: (sql, ...params) => statement(sql).run(...params),
-    transaction(work) {
-      db.exec('BEGIN IMMEDIATE');
+    transaction(work, { readOnly = false } = {}) {
+      db.exec(readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE');
       try {
         const result = work();
         db.exec('COMMIT');

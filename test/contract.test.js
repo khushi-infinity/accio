@@ -28,14 +28,14 @@ function listen(app, since = 0) {
   const socket = new WebSocket(app.origin.replace('http:', 'ws:') + `/ws?matchId=demo&since=${since}`);
   const events = [];
   socket.on('message', data => events.push({ ...JSON.parse(data), receivedAt: performance.now() }));
-  function until(predicate) {
+  function until(predicate, timeout = 800) {
     const existing = events.find(predicate);
     if (existing) return Promise.resolve(existing);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         socket.off('message', check);
         reject(new Error('Timed out waiting for WebSocket event'));
-      }, 800);
+      }, timeout);
       function check() {
         const event = events.find(predicate);
         if (!event) return;
@@ -192,4 +192,47 @@ test('delayed model commentary never delays the ball and is stored for replay', 
   assert.equal(commentary.commentarySource, 'ai');
   const replay = await app.call(`${match}/balls`);
   assert.equal(replay.data.balls[0].commentary, commentary.commentary);
+});
+
+
+test('transient commentary failure persists a retry without intercepting live delivery', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'krikbuzz-ai-retry-'));
+  const dbPath = join(directory, 'match.sqlite');
+  let calls = 0;
+  const ai = createAI({
+    baseUrl: 'http://retry-fixture', model: 'test',
+    request: async () => ++calls === 1
+      ? new Response(null, { status: 503, headers: { 'Retry-After': '0' } })
+      : Response.json({ choices: [{ message: { content: '1' } }] })
+  });
+  let app;
+  try {
+    app = await launch({ dbPath, ai });
+    const client = listen(app);
+    await client.until(event => event.type === 'ready');
+    app.deliver({ batRuns: 4 });
+    const delivery = await client.until(event => event.type === 'ball');
+    assert.match(delivery.commentary, /Mitchell Starc to Rohit Sharma/);
+    assert.equal(delivery.commentarySource, null);
+    const deadline = Date.now() + 2000;
+    let retryQueued = false;
+    do {
+      const metrics = await (await fetch(app.origin + '/metrics')).text();
+      retryQueued = metrics.includes('krikbuzz_commentary_retries_total 1');
+      if (!retryQueued) await new Promise(resolve => setTimeout(resolve, 15));
+    } while (!retryQueued && Date.now() < deadline);
+    assert.ok(retryQueued);
+    assert.equal(calls, 1);
+    await app.close();
+    app = await launch({ dbPath, ai });
+    const resumed = listen(app, delivery.seq);
+    const updated = await resumed.until(event => event.type === 'commentary', 2500);
+    assert.equal(updated.commentarySource, 'ai');
+    assert.equal(updated.seq, delivery.seq);
+    assert.equal(calls, 2);
+    assert.equal((await app.call(`${match}/balls`)).data.balls[0].commentarySource, 'ai');
+  } finally {
+    await app?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });

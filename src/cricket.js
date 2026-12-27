@@ -22,6 +22,7 @@ export function newInnings(previous) {
     target: batting ? previous.runs + 1 : null,
     firstInnings: batting ? previous.score : null,
     firstBatters: batting ? previous.batters : [],
+    firstBowlers: batting ? previous.bowlers : [],
     batters: teams[batting].batters.map(name => ({ name, runs: 0, balls: 0, fours: 0, sixes: 0, out: false })),
     bowlers: []
   };
@@ -108,7 +109,7 @@ export function applyDelivery(previous, delivery, seq, at = Date.now()) {
 
 export function scorecard(state) {
   if (!state) return null;
-  return { score: state.score, batters: state.batters, firstBatters: state.firstBatters ?? [], bowlers: state.bowlers, crease: [state.striker, state.partner] };
+  return { score: state.score, batters: state.batters, firstBatters: state.firstBatters ?? [], firstBowlers: state.firstBowlers ?? [], bowlers: state.bowlers, crease: [state.striker, state.partner] };
 }
 
 export function inningsHighlights(state) {

@@ -9,9 +9,12 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env src/server.js",
     "test": "node --test test/*.test.js",
-    "test:ui": "node test-ui.mjs"
+    "test:ui": "node test-ui.mjs",
+    "test:redis": "node --test test/redis.integration.mjs",
+    "test:load": "node scripts/load.mjs"
   },
   "dependencies": {
+    "redis": "5.10.0",
     "ws": "8.23.0"
   },
   "devDependencies": {
