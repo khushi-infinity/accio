@@ -237,6 +237,45 @@ test('delayed model commentary never delays the ball and is stored for replay', 
   assert.equal(replay.data.balls[0].commentary, commentary.commentary);
 });
 
+test('local provider fixture summarizes an ended innings from exactly three stored highlights', async t => {
+  const requests = [];
+  const ai = createAI({
+    baseUrl: 'http://summary-fixture', model: 'test',
+    request: async (_url, options) => {
+      const request = JSON.parse(options.body);
+      requests.push({
+        system: request.messages[0].content,
+        input: JSON.parse(request.messages[1].content)
+      });
+      return Response.json({ choices: [{ message: { content: '2' } }] });
+    }
+  });
+  const app = await launch({ ai, commentaryWorker: false });
+  t.after(() => app.close());
+  const live = listen(app);
+  await live.until(event => event.type === 'ready');
+
+  await app.deliver({ batRuns: 4 });
+  for (let wicket = 0; wicket < 10; wicket++) await app.deliver({ batRuns: 0, wicket: true });
+
+  const deadline = Date.now() + 1500;
+  let summary;
+  let highlights;
+  do {
+    summary = (await app.call(match)).data.summary;
+    highlights = requests[0]?.input.data.inningsFacts;
+    if (highlights && summary.highlights[0] === highlights[1]) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  } while (Date.now() < deadline);
+
+  assert.equal(requests.length, 1);
+  assert.match(requests[0].system, /Return only an integer/);
+  assert.equal(highlights.length, 3);
+  assert.deepEqual(summary.highlights, [highlights[1], highlights[0], highlights[2]]);
+  const update = await live.until(event =>
+    event.type === 'summary' && event.summary.highlights[0] === highlights[1]);
+  assert.deepEqual(update.summary.highlights, summary.highlights);
+});
 
 test('transient commentary failure persists a retry without intercepting live delivery', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'krikbuzz-ai-retry-'));

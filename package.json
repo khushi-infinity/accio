@@ -11,6 +11,7 @@
     "test": "node --test test/*.test.js",
     "test:ui": "node test-ui.mjs",
     "test:redis": "node --test test/redis.integration.mjs",
+    "test:provider": "node --test test/provider.integration.mjs",
     "test:load": "node scripts/load.mjs"
   },
   "dependencies": {

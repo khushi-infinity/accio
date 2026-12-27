@@ -8,6 +8,7 @@ A mobile-first match centre for a simulated India vs Australia T20. Follow the s
 - A live scorecard, recent deliveries, and replay after reconnecting.
 - Fan accounts, moderated chat, over-by-over predictions, and a leaderboard.
 - Ask questions about match facts. Answers are grounded in the stored score and player statistics.
+- A three-part innings summary with the total, top batter, and result or chase target.
 - A progressive web app that can show the latest scorecard after an online visit. Wicket notifications require a connected tab and browser permission.
 - Optional OpenAI-compatible model integration. Without a provider, deterministic local answers, commentary, and rule-based chat moderation are used.
 
@@ -22,6 +23,7 @@ Try the [Krikbuzz Live simulated demo](https://accio-lemon.vercel.app). The free
 - [Architecture](ARCHITECTURE.md) - hosted topology, components, data model, and trade-offs.
 - [Deployment guide](docs/deployment.md) - local and hosted configuration, review steps, and operating requirements.
 - [Evaluator walkthrough](docs/walkthrough.md) - reconnect/replay behavior, model flows, and benchmark interpretation.
+- [Competition evaluation](docs/competition.md) - judge signup/login, local test evidence, and the AI-tool usage log.
 
 ## Contents
 
@@ -98,11 +100,13 @@ npm run test:ui
 
 `test:redis` starts a disposable Redis on loopback using `redis-server` or `REDIS_SERVER_BIN`. To use an existing test broker, set `TEST_REDIS_URL`. The tests launch two separate Node processes and use an isolated channel and temporary SQLite database. `CHROMIUM_PATH` can point the UI test at an existing Chromium executable.
 
-- The contract suite covers auth, role restrictions, ball and score feeds, predictions, chat, and grounded answers.
-- The Redis suite covers cross-node fan-out with polling disabled for the duration, concurrent writes and picks, shared limits, cross-node replay, broker outage fallback, simulator failover after a process exit, and background model work through a local HTTP provider stub.
+- The contract suite covers auth, role restrictions, ball and score feeds, predictions, chat, grounded answers, and persisted three-highlight innings summaries.
+- The Redis suite covers cross-node fan-out with polling disabled for the duration, concurrent writes and picks, shared limits, cross-node replay, broker outage fallback, simulator failover after a process exit, and background model work through a local HTTP provider stub. A local HTTP stub is not a real-provider test.
 - The browser suite covers keyboard navigation, responsive layouts from 320 px, demo and wicket indicators, small-label contrast, and offline recovery after an older or failed score response.
 
 See the [rubric audit](docs/rubric-audit.md), [current-source Compose load results](docs/source-preview-load.json), [cached-image baseline](docs/compose-load.json), and [native-process comparison](docs/loopback-load.json). Real-provider and public-URL testing remain review gates. The load command observes the simulator through the supplied URL and needs no administrator credentials.
+
+The opt-in [`npm run test:provider`](docs/competition.md#local-verification-evidence) test requires explicitly supplied provider environment variables and is not run by `npm test`. It does not load `.env`.
 
 ## Operating limits
 

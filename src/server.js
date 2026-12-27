@@ -28,6 +28,7 @@ const files = new Map([
 
 const chatHistorySql = `SELECT chat.id, chat.user_id AS userId, users.name, chat.text, chat.at
   FROM chat JOIN users ON users.id=chat.user_id ORDER BY chat.id DESC LIMIT 50`;
+const pendingFanoutLimit = 128;
 
 function parseSince(value) {
   if (value === null) return 0;
@@ -149,7 +150,18 @@ export async function createApp({
     const payload = JSON.stringify(event);
     let sent = 0;
     for (const socket of hub.clients) {
-      if (!socket.live || eventId <= socket.eventCursor) continue;
+      if (socket.readyState !== WebSocket.OPEN) continue;
+      if (!socket.live) {
+        if (socket.pendingEvents.length >= pendingFanoutLimit) {
+          metrics.increment('ws_replay_buffer_overflows_total');
+          socket.pendingEvents.length = 0;
+          socket.terminate();
+          continue;
+        }
+        socket.pendingEvents.push({ eventId, payload, event });
+        continue;
+      }
+      if (eventId <= socket.eventCursor) continue;
       if (send(socket, payload)) sent++;
     }
     if (event.type === 'ball' && sent) {
@@ -483,6 +495,7 @@ export async function createApp({
       const since = parseSince(url.searchParams.get('since'));
       hub.handleUpgrade(request, socket, head, connection => {
         connection.live = false;
+        connection.pendingEvents = [];
         connection.alive = true;
         connection.on('error', () => connection.terminate());
         connection.on('pong', () => { connection.alive = true; });
@@ -514,7 +527,18 @@ export async function createApp({
             }
             connection.eventCursor = ready.watermark;
             connection.live = true;
-            send(connection, JSON.stringify(ready.payload));
+            const pendingEvents = connection.pendingEvents;
+            connection.pendingEvents = [];
+            if (!send(connection, JSON.stringify(ready.payload))) return;
+            pendingEvents.sort((left, right) => left.eventId - right.eventId);
+            for (const pending of pendingEvents) {
+              if (pending.eventId <= ready.watermark) continue;
+              if (!send(connection, pending.payload)) return;
+              if (pending.event.type === 'ball') {
+                metrics.increment('ws_live_deliveries_total');
+                metrics.observe('ws_dispatch_lag_ms', Math.max(0, Date.now() - pending.event.at));
+              }
+            }
             metrics.observe('ws_replay_ms', performance.now() - started);
           } catch (error) {
             metrics.increment('ws_replay_errors_total');
