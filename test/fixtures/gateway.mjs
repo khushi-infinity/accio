@@ -12,7 +12,7 @@ process.on('message', async message => {
     process.exit(0);
   }
   try {
-    process.send({ request: message.request, ball: app.deliver(message.delivery) });
+    process.send({ request: message.request, ball: await app.deliver(message.delivery) });
   } catch (error) {
     process.send({ request: message.request, error: error.message });
   }

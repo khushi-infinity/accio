@@ -1,5 +1,6 @@
 const $ = id => document.getElementById(id);
 const root = '/api/matches/demo';
+const backendOrigin = globalThis.KRIKBUZZ_BACKEND_ORIGIN || location.origin;
 const snapshotKey = 'krikbuzz-scorecard-v1';
 const teamNames = { IND: 'India', AUS: 'Australia' };
 const make = (tag, value, className) => {
@@ -47,7 +48,7 @@ async function api(path, { method = 'GET', data, auth = true } = {}) {
   const headers = {};
   if (data) headers['Content-Type'] = 'application/json';
   if (auth && token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(path, { method, headers, body: data ? JSON.stringify(data) : undefined });
+  const response = await fetch(new URL(path, backendOrigin), { method, headers, body: data ? JSON.stringify(data) : undefined });
   const result = await response.json();
   if (!response.ok) {
     const error = new Error(result.error || 'Something went wrong. Try again.');
@@ -317,8 +318,11 @@ async function refreshScorecard() {
 function connect() {
   clearTimeout(retry);
   if (socket && socket.readyState < WebSocket.CLOSING) return;
-  const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const current = new WebSocket(`${scheme}//${location.host}/ws?matchId=demo&since=${seq}`);
+  const websocketUrl = new URL('/ws', backendOrigin);
+  websocketUrl.protocol = websocketUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+  websocketUrl.searchParams.set('matchId', 'demo');
+  websocketUrl.searchParams.set('since', seq);
+  const current = new WebSocket(websocketUrl);
   socket = current;
   let readyTimer = setTimeout(() => current.close(), 12_000);
   current.addEventListener('open', () => connection('catching'));

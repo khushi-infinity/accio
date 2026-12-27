@@ -16,6 +16,7 @@ const files = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/backend-config.js', ['backend-config.js', 'text/javascript; charset=utf-8']],
   ['/stadium.jpg', ['stadium.jpg', 'image/jpeg']],
   ['/stadium-bg.svg', ['stadium-bg.svg', 'image/svg+xml']],
   ['/matchday.svg', ['matchday.svg', 'image/svg+xml']],
@@ -61,22 +62,34 @@ function json(response, status, data) {
   response.end(JSON.stringify(data));
 }
 
+function configuredOrigin(value) {
+  if (!value) return null;
+  let url;
+  try { url = new URL(value); }
+  catch { throw new Error('FRONTEND_ORIGIN must be an exact HTTPS origin.'); }
+  if (url.protocol !== 'https:' || url.origin !== value) {
+    throw new Error('FRONTEND_ORIGIN must be an exact HTTPS origin without a path or trailing slash.');
+  }
+  return url.origin;
+}
+
 export async function createApp({
   dbPath = ':memory:', intervalMs = 2800, seed = true, ai = createAI(),
-  adminEmail, adminPassword, random = Math.random, trustProxy = false, redisUrl, redisChannel,
-  pollMs = 250, instanceId = 'local', commentaryWorker = true
+  adminEmail, adminPassword, random = Math.random, trustProxy = false, frontendOrigin, redisUrl, redisChannel,
+  libsqlUrl, libsqlAuthToken, libsqlClient, pollMs = 250, instanceId = 'local', commentaryWorker = true
 } = {}) {
   if (!/^[a-zA-Z0-9_-]{1,40}$/.test(instanceId)) throw new Error('INSTANCE_ID must be 1–40 letters, numbers, underscores or hyphens.');
-  const store = openStore(dbPath);
+  frontendOrigin = configuredOrigin(frontendOrigin);
+  const store = await openStore(dbPath, { url: libsqlUrl, authToken: libsqlAuthToken, client: libsqlClient });
   const auth = createAuth(store);
   try { await auth.bootstrap(adminEmail, adminPassword); }
-  catch (error) { store.close(); throw error; }
+  catch (error) { await store.close(); throw error; }
   const hub = new WebSocketServer({ noServer: true, maxPayload: 1024, perMessageDeflate: false });
   const metrics = createMetrics();
   let closed = false;
 
-  function current() {
-    const row = store.get("SELECT seq,state FROM match_state WHERE id='demo'");
+  async function current(connection = store) {
+    const row = await connection.get("SELECT seq,state FROM match_state WHERE id='demo'");
     return { seq: row?.seq ?? 0, state: row ? JSON.parse(row.state) : null };
   }
 
@@ -85,20 +98,39 @@ export async function createApp({
     return (proxyAddress || request.socket.remoteAddress || 'unknown').slice(0, 100);
   }
 
-  function leaderboard() {
-    return store.all(`SELECT users.id AS userId, users.name, SUM(predictions.points) AS points, COUNT(*) AS predictions
+  function originAllowed(request, origin) {
+    if (frontendOrigin && origin === frontendOrigin) return true;
+    try {
+      const host = trustProxy
+        ? request.headers['x-forwarded-host']?.split(',')[0]?.trim() || request.headers.host
+        : request.headers.host;
+      const protocol = trustProxy
+        ? request.headers['x-forwarded-proto']?.split(',')[0]?.trim()
+        : request.socket.encrypted ? 'https' : 'http';
+      return Boolean(host && ['http', 'https'].includes(protocol) && new URL(origin).origin === origin &&
+        new URL(`${protocol}://${host}`).origin === origin);
+    } catch {
+      return false;
+    }
+  }
+
+  async function leaderboard(connection = store) {
+    return (await connection.all(`SELECT users.id AS userId, users.name, SUM(predictions.points) AS points, COUNT(*) AS predictions
       FROM predictions JOIN users ON users.id=predictions.user_id WHERE points IS NOT NULL
       GROUP BY user_id ORDER BY points DESC, predictions DESC, users.name, users.id LIMIT 100`)
-      .map((entry, index) => ({ rank: index + 1, ...entry }));
+    ).map((entry, index) => ({ rank: index + 1, ...entry }));
   }
 
-  function viewerPredictions(userId) {
-    return store.all(`SELECT innings, over, bucket, points FROM predictions WHERE user_id=? AND innings >= ?
-      ORDER BY innings DESC, over DESC`, userId, Math.max(1, (current().state?.innings ?? 1) - 1));
+  async function viewerPredictions(userId) {
+    return store.transaction(async tx => {
+      const { state } = await current(tx);
+      return tx.all(`SELECT innings, over, bucket, points FROM predictions WHERE user_id=? AND innings >= ?
+        ORDER BY innings DESC, over DESC`, userId, Math.max(1, (state?.innings ?? 1) - 1));
+    }, { readOnly: true });
   }
 
-  function latestSummary() {
-    const row = store.get('SELECT innings, highlights FROM summaries ORDER BY innings DESC LIMIT 1');
+  async function latestSummary(connection = store) {
+    const row = await connection.get('SELECT innings, highlights FROM summaries ORDER BY innings DESC LIMIT 1');
     return row ? { innings: row.innings, highlights: JSON.parse(row.highlights) } : null;
   }
 
@@ -126,26 +158,28 @@ export async function createApp({
     }
   }
 
-  const fanout = createFanout({ store, redisUrl, channel: redisChannel, pollMs, dispatch, metrics });
+  const fanout = await createFanout({ store, redisUrl, channel: redisChannel, pollMs, dispatch, metrics });
   const useWorker = ai.enabled && commentaryWorker;
   let activeJobs = 0;
 
-  function pumpCommentary() {
+  async function pumpCommentary() {
     if (!useWorker || closed || activeJobs >= 4) return;
-    const jobs = store.transaction(() => {
+    const jobs = await store.transaction(async tx => {
       const now = Date.now();
-      const rows = store.all(`SELECT balls.*, COALESCE(commentary_retries.attempts,0) AS retries
+      const rows = await tx.all(`SELECT balls.*, COALESCE(commentary_retries.attempts,0) AS retries
         FROM balls LEFT JOIN commentary_claims ON balls.seq=commentary_claims.seq
         LEFT JOIN commentary_retries ON balls.seq=commentary_retries.seq
         WHERE balls.source IS NULL AND (commentary_claims.until IS NULL OR commentary_claims.until <= ?)
           AND (commentary_retries.due_at IS NULL OR commentary_retries.due_at <= ?)
         ORDER BY balls.seq LIMIT ?`, now, now, 4 - activeJobs);
-      return rows.map(row => {
+      const jobs = [];
+      for (const row of rows) {
         const claim = randomUUID();
-        store.run(`INSERT INTO commentary_claims VALUES (?,?,?) ON CONFLICT(seq)
+        await tx.run(`INSERT INTO commentary_claims VALUES (?,?,?) ON CONFLICT(seq)
           DO UPDATE SET owner=excluded.owner,until=excluded.until`, row.seq, claim, now + 15_000);
-        return { ball: readBall(row), claim, retries: row.retries };
-      });
+        jobs.push({ ball: readBall(row), claim, retries: row.retries });
+      }
+      return jobs;
     });
 
     for (const { ball, claim, retries } of jobs) {
@@ -155,25 +189,26 @@ export async function createApp({
         .catch(() => ({ text: commentaryChoices(ball)[0], source: 'local' }))
         .then(({ text, source, retryAt }) => {
           if (closed) return;
-          const result = store.transaction(() => {
-            const removed = store.run('DELETE FROM commentary_claims WHERE seq=? AND owner=?', ball.seq, claim);
+          return store.transaction(async tx => {
+            const removed = await tx.run('DELETE FROM commentary_claims WHERE seq=? AND owner=?', ball.seq, claim);
             if (!removed.changes) return 'lost';
             if (retryAt && retries < 2) {
-              store.run(`INSERT INTO commentary_retries (seq,attempts,due_at) VALUES (?,?,?)
+              await tx.run(`INSERT INTO commentary_retries (seq,attempts,due_at) VALUES (?,?,?)
                 ON CONFLICT(seq) DO UPDATE SET attempts=excluded.attempts,due_at=excluded.due_at`,
               ball.seq, retries + 1, Math.max(Date.now() + 500, retryAt));
               return 'retry';
             }
-            store.run('DELETE FROM commentary_retries WHERE seq=?', ball.seq);
-            store.run('UPDATE balls SET commentary=?,source=? WHERE seq=?', text, source, ball.seq);
-            fanout.append({ type: 'commentary', matchId: match.id, seq: ball.seq, commentary: text, commentarySource: source });
+            await tx.run('DELETE FROM commentary_retries WHERE seq=?', ball.seq);
+            await tx.run('UPDATE balls SET commentary=?,source=? WHERE seq=?', text, source, ball.seq);
+            await fanout.append({ type: 'commentary', matchId: match.id, seq: ball.seq, commentary: text, commentarySource: source }, tx);
             return 'saved';
+          }).then(result => {
+            if (result === 'retry') metrics.increment('commentary_retries_total');
+            if (result === 'saved') {
+              metrics.increment(source === 'ai' ? 'commentary_model_total' : 'commentary_fallback_total');
+              return fanout.notify();
+            }
           });
-          if (result === 'retry') metrics.increment('commentary_retries_total');
-          if (result === 'saved') {
-            metrics.increment(source === 'ai' ? 'commentary_model_total' : 'commentary_fallback_total');
-            fanout.notify();
-          }
         })
         .catch(error => console.error('Could not save commentary', error.message))
         .finally(() => {
@@ -190,41 +225,40 @@ export async function createApp({
     commentaryScheduled = true;
     setImmediate(() => {
       commentaryScheduled = false;
-      try { pumpCommentary(); }
-      catch (error) { console.error('Commentary queue read failed', error.message); }
+      pumpCommentary().catch(error => console.error('Commentary queue read failed', error.message));
     });
   }
 
-  function deliver(delivery, { history = false, at, expectedSeq, automatic = false } = {}) {
+  async function deliver(delivery, { history = false, at, expectedSeq, automatic = false } = {}) {
     const started = performance.now();
     let summary = null;
-    const ball = store.transaction(() => {
+    const ball = await store.transaction(async tx => {
       const timestamp = at ?? Date.now();
       if (automatic) {
-        const claimed = store.run(`UPDATE simulator_schedule SET due_at=?,last_instance=?
+        const claimed = await tx.run(`UPDATE simulator_schedule SET due_at=?,last_instance=?
           WHERE id='demo' AND due_at<=?`, timestamp + intervalMs, instanceId, timestamp);
         if (!claimed.changes) return null;
       }
-      const { seq, state } = current();
+      const { seq, state } = await current(tx);
       if (expectedSeq !== undefined && seq !== expectedSeq) return null;
       const { state: updated, ball } = applyDelivery(state, delivery ?? simulatedDelivery(random), seq + 1, timestamp);
       const initialLine = commentaryChoices(ball)[ball.seq % 3];
-      store.run('INSERT INTO balls (seq,innings,payload,commentary,source) VALUES (?,?,?,?,?)',
+      await tx.run('INSERT INTO balls (seq,innings,payload,commentary,source) VALUES (?,?,?,?,?)',
         ball.seq, ball.innings, JSON.stringify(ball), initialLine, ai.enabled ? null : 'local');
-      store.run(`INSERT INTO match_state VALUES ('demo',?,?) ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,state=excluded.state`,
+      await tx.run(`INSERT INTO match_state VALUES ('demo',?,?) ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,state=excluded.state`,
         ball.seq, JSON.stringify(updated));
-      fanout.append(ball);
+      await fanout.append(ball, tx);
       if (ball.overResult !== null) {
-        const result = store.run(`UPDATE predictions SET points=CASE bucket WHEN '0-5' THEN ? WHEN '6-10' THEN ? ELSE ? END
+        const result = await tx.run(`UPDATE predictions SET points=CASE bucket WHEN '0-5' THEN ? WHEN '6-10' THEN ? ELSE ? END
           WHERE innings=? AND over=? AND points IS NULL`,
         ...buckets.map(bucket => predictionPoints(bucket, ball.overResult)), ball.innings, ball.over);
-        if (result.changes) fanout.append({ type: 'leaderboard', leaderboard: leaderboard() });
+        if (result.changes) await fanout.append({ type: 'leaderboard', leaderboard: await leaderboard(tx) }, tx);
       }
       if (updated.ended) {
-        store.run('DELETE FROM predictions WHERE innings=? AND over>? AND points IS NULL', ball.innings, ball.over);
+        await tx.run('DELETE FROM predictions WHERE innings=? AND over>? AND points IS NULL', ball.innings, ball.over);
         summary = { innings: updated.innings, highlights: inningsHighlights(updated) };
-        store.run('INSERT INTO summaries VALUES (?,?)', summary.innings, JSON.stringify(summary.highlights));
-        fanout.append({ type: 'summary', summary });
+        await tx.run('INSERT INTO summaries VALUES (?,?)', summary.innings, JSON.stringify(summary.highlights));
+        await fanout.append({ type: 'summary', summary }, tx);
       }
       return { ...ball, commentary: initialLine, commentarySource: ai.enabled ? null : 'local' };
     });
@@ -233,58 +267,60 @@ export async function createApp({
     metrics.increment('balls_committed_total');
     if (automatic) metrics.increment('simulator_deliveries_total');
     if (!history) {
-      fanout.notify();
+      await fanout.notify();
       wakeCommentary();
     }
     // Optional summary enrichment uses the same grounded resolver as commentary.
     if (summary && ai.enabled && !history) {
       ai.summarize(summary.highlights).then(({ text: highlights, source }) => {
         if (closed || source !== 'ai') return;
-        store.transaction(() => {
-          store.run('UPDATE summaries SET highlights=? WHERE innings=?', JSON.stringify(highlights), summary.innings);
-          if (latestSummary()?.innings === summary.innings) {
-            fanout.append({ type: 'summary', summary: { innings: summary.innings, highlights } });
+        return store.transaction(async tx => {
+          await tx.run('UPDATE summaries SET highlights=? WHERE innings=?', JSON.stringify(highlights), summary.innings);
+          if ((await latestSummary(tx))?.innings === summary.innings) {
+            await fanout.append({ type: 'summary', summary: { innings: summary.innings, highlights } }, tx);
           }
-        });
-        fanout.notify();
+        }).then(() => fanout.notify());
       }).catch(error => console.error('Could not enrich innings highlights', error.message));
     }
     return ball;
   }
 
-  if (seed && !current().seq) {
+  if (seed && !(await current()).seq) {
     const opening = [0,4,1,0,4,1,1,0,2,4,0,1,6,0,1,2,0,4,1,2,0,'W',4,0,1,4,0,6,1,2,4,1,0,1,2,1,0,4,1,0,1,6,2,4];
-    opening.forEach((mark, index) => deliver(mark === 'W' ? { batRuns: 0, wicket: true } : { batRuns: mark },
-      { history: true, expectedSeq: index, at: Date.now() - (opening.length - index) * 2800 }));
-    fanout.notify();
+    for (const [index, mark] of opening.entries()) {
+      await deliver(mark === 'W' ? { batRuns: 0, wicket: true } : { batRuns: mark },
+        { history: true, expectedSeq: index, at: Date.now() - (opening.length - index) * 2800 });
+    }
+    await fanout.notify();
   }
   const workerPoll = useWorker ? setInterval(wakeCommentary, 500).unref() : null;
   wakeCommentary();
 
-  function snapshot() {
-    return store.transaction(() => {
-      const { seq, state } = current();
+  async function snapshot() {
+    return store.transaction(async tx => {
+      const { seq, state } = await current(tx);
       return {
-        match, seq, balls: recentBalls(), scorecard: scorecard(state), prediction: nextPrediction(state), leaderboard: leaderboard(),
-        chat: store.all(chatHistorySql).reverse(), summary: latestSummary()
+        match, seq, balls: await recentBalls(tx), scorecard: scorecard(state), prediction: nextPrediction(state),
+        leaderboard: await leaderboard(tx), chat: (await tx.all(chatHistorySql)).reverse(), summary: await latestSummary(tx)
       };
     }, { readOnly: true });
   }
 
-  function recentBalls() {
-    return store.all('SELECT * FROM balls ORDER BY seq DESC LIMIT 24').reverse().map(readBall);
+  async function recentBalls(connection = store) {
+    return (await connection.all('SELECT * FROM balls ORDER BY seq DESC LIMIT 24')).reverse().map(readBall);
   }
 
-  function makePrediction(user, data) {
+  async function makePrediction(user, data) {
     const { innings, over, bucket } = data;
     if (!Number.isSafeInteger(innings) || innings < 1 || !Number.isInteger(over) || over < 1 || over > 20 || !buckets.includes(bucket)) {
       throw fault(400, 'Choose a valid innings, over and runs bucket.');
     }
-    return store.transaction(() => {
-      const next = nextPrediction(current().state);
+    return store.transaction(async tx => {
+      const { state } = await current(tx);
+      const next = nextPrediction(state);
       if (innings < next.innings || (innings === next.innings && over < next.over)) throw fault(409, 'That over is locked because it has started or the innings ended.');
       if (innings !== next.innings || over !== next.over) throw fault(409, `Predictions are open for innings ${next.innings}, over ${next.over}.`);
-      const inserted = store.run('INSERT OR IGNORE INTO predictions (user_id, innings, over, bucket) VALUES (?,?,?,?)', user.id, innings, over, bucket);
+      const inserted = await tx.run('INSERT OR IGNORE INTO predictions (user_id, innings, over, bucket) VALUES (?,?,?,?)', user.id, innings, over, bucket);
       if (!inserted.changes) throw fault(409, 'You already have a prediction for that over.');
       return { innings, over, bucket, points: null };
     });
@@ -294,11 +330,11 @@ export async function createApp({
     const text = typeof data.text === 'string' ? data.text.trim() : '';
     if (!text || text.length > 280 || /[\x00-\x1f\x7f]/.test(text)) throw fault(400, 'Enter a message between 1 and 280 characters.');
     const now = Date.now();
-    store.transaction(() => {
-      store.run('DELETE FROM chat_attempts WHERE at <= ?', now - 10_000);
-      const { count } = store.get('SELECT COUNT(*) AS count FROM chat_attempts WHERE user_id=?', user.id);
+    await store.transaction(async tx => {
+      await tx.run('DELETE FROM chat_attempts WHERE at <= ?', now - 10_000);
+      const { count } = await tx.get('SELECT COUNT(*) AS count FROM chat_attempts WHERE user_id=?', user.id);
       if (count >= 5) throw fault(429, 'Five messages per 10 seconds. Wait a moment and try again.');
-      store.run('INSERT INTO chat_attempts VALUES (?,?)', user.id, now);
+      await tx.run('INSERT INTO chat_attempts VALUES (?,?)', user.id, now);
     });
     const verdict = await ai.moderate(text);
     if (verdict === null) {
@@ -309,15 +345,15 @@ export async function createApp({
       metrics.increment('chat_blocked_total');
       throw fault(422, 'That message was blocked. Keep the conversation respectful.');
     }
-    const message = store.transaction(() => {
+    const message = await store.transaction(async tx => {
       const at = Date.now();
-      const id = Number(store.run('INSERT INTO chat (user_id,text,at) VALUES (?,?,?)', user.id, text, at).lastInsertRowid);
+      const id = Number((await tx.run('INSERT INTO chat (user_id,text,at) VALUES (?,?,?)', user.id, text, at)).lastInsertRowid);
       const message = { id, userId: user.id, name: user.name, text, at };
-      fanout.append({ type: 'chat', message });
+      await fanout.append({ type: 'chat', message }, tx);
       return message;
     });
     metrics.increment('chat_accepted_total');
-    fanout.notify();
+    await fanout.notify();
     return message;
   }
 
@@ -336,33 +372,33 @@ export async function createApp({
     }
     if (method === 'GET' && pathname === '/api/health') return json(response, 200, { status: 'ok' });
     if (method === 'GET' && pathname === '/api/ready') {
-      const { seq } = current();
-      const schedule = store.get("SELECT due_at, last_instance FROM simulator_schedule WHERE id='demo'");
+      const { seq } = await current();
+      const schedule = await store.get("SELECT due_at, last_instance FROM simulator_schedule WHERE id='demo'");
       return json(response, 200, {
         status: 'ready', instanceId, seq, redis: redisUrl ? fanout.ready() : null, now: Date.now(),
         simulator: { enabled: intervalMs > 0, nextDueAt: schedule?.due_at ?? null, lastInstance: schedule?.last_instance ?? null }
       });
     }
     if (method === 'GET' && pathname === '/metrics') {
-      const { seq } = current();
-      const pending = store.get('SELECT COUNT(*) AS count FROM balls WHERE source IS NULL').count;
+      const { seq } = await current();
+      const pending = (await store.get('SELECT COUNT(*) AS count FROM balls WHERE source IS NULL')).count;
       response.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', 'Cache-Control': 'no-store' });
       return response.end(metrics.render({
         ball_seq: seq, ws_connections: hub.clients.size, redis_ready: Number(fanout.ready()),
-        fanout_pending: fanout.lag(), commentary_pending: pending
+        fanout_pending: await fanout.lag(), commentary_pending: pending
       }));
     }
     if (method === 'GET' && pathname === '/api/matches') {
-      const { seq, state } = current();
+      const { seq, state } = await current();
       return json(response, 200, { matches: [{ ...match, score: state?.score ?? null, seq }] });
     }
-    if (pathname === '/api/auth/me' && method === 'GET') return json(response, 200, { user: auth.viewer(request, true) });
+    if (pathname === '/api/auth/me' && method === 'GET') return json(response, 200, { user: await auth.viewer(request, true) });
     if (pathname === '/api/auth/logout' && method === 'POST') {
-      auth.logout(request);
+      await auth.logout(request);
       return json(response, 200, { ok: true });
     }
     if (method === 'POST' && ['/api/auth/signup', '/api/auth/login'].includes(pathname)) {
-      limitRequests(store, 'auth', address(request), 20);
+      await limitRequests(store, 'auth', address(request), 20);
       const data = await body(request);
       return pathname.endsWith('/signup') ? json(response, 201, await auth.signup(data)) : json(response, 200, await auth.login(data));
     }
@@ -370,26 +406,26 @@ export async function createApp({
     const [, id, route] = /^\/api\/matches\/([^/]+)(?:\/([^/]+))?$/.exec(pathname) ?? [];
     if (id !== match.id) throw fault(404, 'Page or match not found.');
     if (method === 'GET') {
-      if (!route) return json(response, 200, snapshot());
+      if (!route) return json(response, 200, await snapshot());
       if (route === 'balls') {
         const since = parseSince(url.searchParams.get('since'));
-        return json(response, 200, { balls: store.all('SELECT * FROM balls WHERE seq>? ORDER BY seq', since).map(readBall) });
+        return json(response, 200, { balls: (await store.all('SELECT * FROM balls WHERE seq>? ORDER BY seq', since)).map(readBall) });
       }
-      if (route === 'leaderboard') return json(response, 200, { leaderboard: leaderboard() });
-      if (route === 'predictions') return json(response, 200, { predictions: viewerPredictions(auth.viewer(request, true).id) });
-      if (route === 'chat') return json(response, 200, { messages: store.all(chatHistorySql).reverse() });
+      if (route === 'leaderboard') return json(response, 200, { leaderboard: await leaderboard() });
+      if (route === 'predictions') return json(response, 200, { predictions: await viewerPredictions((await auth.viewer(request, true)).id) });
+      if (route === 'chat') return json(response, 200, { messages: (await store.all(chatHistorySql)).reverse() });
     }
     if (method === 'POST') {
-      if (route === 'predictions') return json(response, 201, { prediction: makePrediction(auth.viewer(request, true), await body(request)) });
-      if (route === 'chat') return json(response, 201, { message: await postChat(auth.viewer(request, true), await body(request)) });
+      if (route === 'predictions') return json(response, 201, { prediction: await makePrediction(await auth.viewer(request, true), await body(request)) });
+      if (route === 'chat') return json(response, 201, { message: await postChat(await auth.viewer(request, true), await body(request)) });
       if (route === 'ask') {
         const data = await body(request);
         const question = typeof data.question === 'string' ? data.question.trim() : '';
         if (!question || question.length > 300) throw fault(400, 'Enter a question between 1 and 300 characters.');
-        limitRequests(store, 'ask', address(request), 12);
-        const card = store.transaction(() => {
-          const { state } = current();
-          const last = store.get('SELECT * FROM balls ORDER BY seq DESC LIMIT 1');
+        await limitRequests(store, 'ask', address(request), 12);
+        const card = await store.transaction(async tx => {
+          const { state } = await current(tx);
+          const last = await tx.get('SELECT * FROM balls ORDER BY seq DESC LIMIT 1');
           return state && { ...scorecard(state), lastBall: last ? readBall(last) : null };
         }, { readOnly: true });
         const started = performance.now();
@@ -398,8 +434,8 @@ export async function createApp({
         return json(response, 200, { answer });
       }
       if (route === 'simulate') {
-        if (auth.viewer(request, true).role !== 'admin') throw fault(403, 'Only an admin can simulate a delivery.');
-        return json(response, 200, { ball: deliver() });
+        if ((await auth.viewer(request, true)).role !== 'admin') throw fault(403, 'Only an admin can simulate a delivery.');
+        return json(response, 200, { ball: await deliver() });
       }
     }
     throw fault(404, 'Page or match not found.');
@@ -408,6 +444,26 @@ export async function createApp({
   const server = createServer((request, response) => {
     response.setHeader('X-Krikbuzz-Instance', instanceId);
     response.once('finish', () => metrics.increment(`http_${Math.floor(response.statusCode / 100)}xx_total`));
+    const origin = request.headers.origin;
+    if (origin && !originAllowed(request, origin)) return json(response, 403, { error: 'Origin is not allowed.' });
+    if (origin) {
+      response.setHeader('Access-Control-Allow-Origin', origin);
+      response.setHeader('Vary', 'Origin');
+    }
+    if (request.method === 'OPTIONS' && request.headers['access-control-request-method']) {
+      const requestedMethod = request.headers['access-control-request-method'].toUpperCase();
+      const requestedHeaders = (request.headers['access-control-request-headers'] ?? '')
+        .split(',').map(header => header.trim().toLowerCase()).filter(Boolean);
+      if (!origin || !['GET', 'POST'].includes(requestedMethod) ||
+          requestedHeaders.some(header => !['authorization', 'content-type'].includes(header))) {
+        return json(response, 403, { error: 'CORS preflight is not allowed.' });
+      }
+      response.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      response.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      response.setHeader('Access-Control-Max-Age', '600');
+      response.writeHead(204);
+      return response.end();
+    }
     handle(request, response).catch(error => {
       if (!error.status) console.error(error);
       if (!response.headersSent && !response.destroyed) json(response, error.status ?? 500, { error: error.status ? error.message : 'Something went wrong. Please try again.' });
@@ -420,6 +476,9 @@ export async function createApp({
   server.on('upgrade', (request, socket, head) => {
     try {
       const url = new URL(request.url, 'http://localhost');
+      if (request.headers.origin && !originAllowed(request, request.headers.origin)) {
+        throw fault(403, 'Origin is not allowed.');
+      }
       if (url.pathname !== '/ws' || url.searchParams.get('matchId') !== match.id) throw fault(404, 'Match not found.');
       const since = parseSince(url.searchParams.get('since'));
       hub.handleUpgrade(request, socket, head, connection => {
@@ -427,29 +486,30 @@ export async function createApp({
         connection.alive = true;
         connection.on('error', () => connection.terminate());
         connection.on('pong', () => { connection.alive = true; });
-        let cursor = Math.min(current().seq, since);
+        let cursor;
         const started = performance.now();
-        function replay() {
+        async function replay() {
           if (closed || connection.readyState !== WebSocket.OPEN) return;
           try {
-            const rows = store.all('SELECT * FROM balls WHERE seq>? ORDER BY seq LIMIT 128', cursor);
+            if (cursor === undefined) cursor = Math.min((await current()).seq, since);
+            const rows = await store.all('SELECT * FROM balls WHERE seq>? ORDER BY seq LIMIT 128', cursor);
             for (const row of rows) {
               if (!send(connection, JSON.stringify(readBall(row)))) return;
               cursor = row.seq;
             }
             metrics.increment('ws_replayed_balls_total', rows.length);
-            const ready = store.transaction(() => {
-              const { seq, state } = current();
+            const ready = await store.transaction(async tx => {
+              const { seq, state } = await current(tx);
               if (cursor !== seq) return null;
               return {
-                watermark: fanout.highWater(),
+                watermark: await fanout.highWater(tx),
                 payload: { type: 'ready', seq, instanceId, scorecard: scorecard(state), prediction: nextPrediction(state),
-                  leaderboard: leaderboard(), chat: store.all(chatHistorySql).reverse(), summary: latestSummary(),
-                  commentary: recentBalls().map(({ seq, commentary, commentarySource }) => ({ seq, commentary, commentarySource })) }
+                  leaderboard: await leaderboard(tx), chat: (await tx.all(chatHistorySql)).reverse(), summary: await latestSummary(tx),
+                  commentary: (await recentBalls(tx)).map(({ seq, commentary, commentarySource }) => ({ seq, commentary, commentarySource })) }
               };
             }, { readOnly: true });
             if (!ready) {
-              setImmediate(replay);
+              setImmediate(() => { void replay(); });
               return;
             }
             connection.eventCursor = ready.watermark;
@@ -458,10 +518,11 @@ export async function createApp({
             metrics.observe('ws_replay_ms', performance.now() - started);
           } catch (error) {
             metrics.increment('ws_replay_errors_total');
+            console.error('WebSocket replay failed', error.message);
             connection.close(1011, 'Replay failed');
           }
         }
-        replay();
+        void replay();
       });
     } catch (error) {
       socket.end(`HTTP/1.1 ${error.status ?? 400} Invalid WebSocket request\r\nConnection: close\r\n\r\n`);
@@ -477,16 +538,18 @@ export async function createApp({
   }, 25_000).unref();
   let timer;
   if (intervalMs > 0) {
-    store.run("INSERT OR IGNORE INTO simulator_schedule (id,due_at) VALUES ('demo',?)", Date.now() + intervalMs);
+    await store.run("INSERT OR IGNORE INTO simulator_schedule (id,due_at) VALUES ('demo',?)", Date.now() + intervalMs);
     const pollInterval = Math.min(100, Math.max(5, Math.floor(intervalMs / 5)));
+    let checking = false;
     timer = setInterval(() => {
-      try {
-        const { due_at } = store.get("SELECT due_at FROM simulator_schedule WHERE id='demo'");
-        if (due_at <= Date.now()) deliver(undefined, { automatic: true });
-      } catch (error) {
-        metrics.increment('simulator_errors_total');
-        console.error('Simulator could not save a delivery', error.message);
-      }
+      if (checking || closed) return;
+      checking = true;
+      store.get("SELECT due_at FROM simulator_schedule WHERE id='demo'")
+        .then(({ due_at }) => due_at <= Date.now() ? deliver(undefined, { automatic: true }) : null)
+        .catch(error => {
+          metrics.increment('simulator_errors_total');
+          console.error('Simulator could not save a delivery', error.message);
+        }).finally(() => { checking = false; });
     }, pollInterval).unref();
   }
 
@@ -504,16 +567,23 @@ export async function createApp({
       for (const connection of hub.clients) connection.terminate();
       hub.close();
       await new Promise(resolve => server.close(resolve));
-      store.close();
+      await store.close();
     }
   };
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const env = process.env;
+  const libsqlUrl = env.TURSO_DATABASE_URL;
+  const libsqlAuthToken = env.TURSO_AUTH_TOKEN;
+  if (env.RENDER === 'true' && (!libsqlUrl || !libsqlAuthToken)) {
+    throw new Error('Render uses an ephemeral filesystem. Configure TURSO_DATABASE_URL and TURSO_AUTH_TOKEN before starting.');
+  }
   const app = await createApp({
     dbPath: env.DB_PATH ?? './data/krikbuzz.sqlite',
     adminEmail: env.ADMIN_EMAIL, adminPassword: env.ADMIN_PASSWORD, trustProxy: env.TRUST_PROXY === '1',
+    frontendOrigin: env.FRONTEND_ORIGIN,
+    libsqlUrl, libsqlAuthToken,
     intervalMs: env.SIMULATOR !== '0' || env.SIMULATOR_STANDBY === '1' ? 2800 : 0,
     seed: env.SIMULATOR !== '0',
     redisUrl: env.REDIS_URL, redisChannel: env.REDIS_CHANNEL, instanceId: env.INSTANCE_ID ?? 'local',

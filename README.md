@@ -16,8 +16,9 @@ Open [localhost:3000](http://localhost:3000). You can watch and ask questions as
 
 - Set `PORT`, `HOST`, or `DB_PATH` in `.env` to change where the server listens or stores data. The default database is `data/krikbuzz.sqlite`. Keep the data directory on a persistent local filesystem. Two instances must use the same SQLite file on the same host.
 - Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` before starting to create an administrator. Use an email that is not already registered as a fan. The bootstrap variables provision a new user. For an existing administrator, editing the variables does not rotate the password. Signup always creates a fan.
-- Set `LLM_BASE_URL`, `LLM_MODEL`, and `LLM_API_KEY` for an OpenAI-compatible chat completions provider. The base URL includes the provider's version prefix, such as `https://api.openai.com/v1`. For a local compatible endpoint that requires no key, set the URL and model. Set an active model explicitly for deployment. See the [deployment review](docs/deployment.md) for a candidate provider and budget.
+- Set `LLM_BASE_URL`, `LLM_MODEL`, and `LLM_API_KEY` only if you choose an OpenAI-compatible chat completions provider. A provider is optional; the local fallback works without one. See the [deployment guide](docs/deployment.md) for hosting requirements.
 - Serve the app behind HTTPS with WebSocket upgrades enabled for public hosting. Set `TRUST_PROXY=1` only behind a trusted proxy that overwrites or safely appends the client address to `X-Forwarded-For`. Outside localhost, HTTPS is also required for the service worker and wicket notifications.
+- For a Vercel-hosted frontend with a separate Node backend, follow the [Vercel frontend deployment guide](docs/deployment.md#vercel-frontend-with-a-node-backend). The app defaults to same-origin API and WebSocket URLs for local and Compose use.
 
 For the two-instance loopback preview of the current checkout with the three service images already cached, use Docker Compose:
 

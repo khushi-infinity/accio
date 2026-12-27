@@ -1,8 +1,8 @@
 # Public demo review
 
-**Status:** Deployment files are prepared. The work stopped before buying infrastructure, configuring credentials, pointing DNS, or publishing a site. The checked-in hostname is a placeholder.
+**Status:** The Vercel static frontend configuration is prepared. No backend host, database, paid provider, account, DNS, or site has been configured. The earlier paid proposal below is not selected for the current free-only approach.
 
-## Proposed target
+## Earlier paid target proposal (not selected)
 
 One DigitalOcean Basic Linux Droplet in Bangalore if capacity and region selection are approved, using the Regular 2 GiB, 2 vCPU plan listed at **$18/month** or **$0.02679/hour**. The topology runs two Node gateways with a shared simulator schedule, Redis and a Caddy HTTPS proxy. Both gateways read and write one durable SQLite WAL on the same host. Redis stays on an internal-only Docker network and needs no externally issued credential. Only Caddy publishes ports. The deployed proxy exposes the app over HTTPS, forwards WebSocket upgrades, and hides the private metrics endpoint. Choose the region based on the evaluators' location and measure the hosted result. [DigitalOcean Droplet pricing](https://www.digitalocean.com/pricing/droplets) · [Caddy automatic HTTPS](https://caddyserver.com/docs/automatic-https)
 
@@ -65,3 +65,32 @@ Before opening public ports:
 Scrape `/metrics` from each container over the internal network or use `docker compose exec app-a node -e "fetch('http://127.0.0.1:3000/metrics').then(r => r.text()).then(console.log)"` with the same Compose flags used to start it. Use `/api/ready` to check Redis reachability and sequence progress. The proxy only uses `/api/health` for routing so durable polling continues during a broker outage. Track delivery lag, the number of clients and replayed balls, pending commentary, event-loop delay, Redis errors, backpressure disconnects, provider fallbacks, and moderation failures.
 
 The public host would still be a shared failure domain. Either updated gateway can advance the shared delivery schedule when the other is stopped. The host and its SQLite disk remain shared dependencies. Provisioning, DNS, TLS issuance and live provider operation are pending endorsement and verification.
+
+## Vercel frontend with a Node backend
+
+Vercel hosts only the static frontend. The [vercel.json](../vercel.json) build runs `scripts/vercel-build.mjs`, writes the public backend origin into `public/backend-config.js`, and publishes `public/`. Set the Vercel build environment variable `KRIKBUZZ_BACKEND_ORIGIN` to the backend's HTTPS origin only, for example `https://api.example.com` (no path or trailing slash). This value is public configuration, not a secret. The browser uses that origin for API requests and connects to its `wss://` WebSocket endpoint. A missing or malformed value fails the Vercel build rather than producing a same-origin deployment that looks healthy but cannot reach the backend.
+
+Run the existing Node service separately on a long-running host:
+
+- Use Node.js 22.13 or later, install the locked production dependencies, and start `node src/server.js`.
+- Set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` together on the backend to select the remote libSQL/Turso store. The exact Node dependency is [`@libsql/client@0.18.0`](https://www.npmjs.com/package/@libsql/client); startup creates missing tables, indexes and foreign-key enforcement triggers. Keep the auth token only in backend secrets. If both variables are omitted outside Render, the existing local `DB_PATH` SQLite store remains the default. No local database is automatically copied to Turso.
+- Terminate TLS at the backend or a reverse proxy and forward WebSocket upgrades. The public endpoints must support HTTPS and WSS.
+- Set `FRONTEND_ORIGIN` on the backend to exactly the Vercel origin, for example `https://accio-lemon.vercel.app` (no path or trailing slash). The backend allows same-origin requests plus this one configured cross-origin frontend; it does not send wildcard CORS headers. Browser API preflight is limited to GET/POST and the Authorization/Content-Type headers. The WebSocket handshake applies the same origin allowlist.
+- If the Node service is behind a trusted proxy, set `TRUST_PROXY=1` only when it overwrites or safely appends the forwarded client address, host, and protocol headers.
+- Review the existing simulator, admin bootstrap, optional model-provider, and monitoring requirements in this document before making the backend public. Do not place backend secrets in Vercel frontend build variables.
+
+Set `KRIKBUZZ_BACKEND_ORIGIN` separately for Vercel Production and Preview environments as needed; each backend instance accepts only one configured frontend origin at a time. Preview domains must be explicitly configured on the backend before browser requests from them will work. A deployment that changes the frontend origin also requires updating `FRONTEND_ORIGIN` and restarting the backend.
+
+Local and Compose deployments are unchanged: the checked-in frontend config leaves the backend origin empty, so the browser uses its own origin for both HTTP and WebSocket traffic. The frontend can cache its latest scorecard locally, but that does not make backend accounts, chat, predictions, match data, or simulator state durable; those remain the responsibility of the backend's configured durable store. Vercel does not run the simulator, serve the API, persist its data, or host the app's WebSocket service.
+
+### Free-tier backend requirements
+
+No backend host or database is provisioned by this project. Render Free services sleep after 15 minutes without inbound traffic and take about a minute to wake; their filesystems are ephemeral and lose local SQLite data on restarts and sleep. The server now refuses to start on Render unless both Turso/libSQL connection variables are configured, so it cannot quietly use ephemeral SQLite. See [Render free instance limits](https://render.com/docs/free) and [Render environment variables](https://render.com/docs/environment-variables).
+
+Remote database transactions preserve the persisted schedule and match state across sleeps. The simulator pauses while Render sleeps; after wake it emits at most one overdue ball, then resumes the normal interval rather than trying to catch up. Clients disconnect during sleep and must reconnect; the existing sequence replay fills in committed balls after the backend wakes. First API/WebSocket attempts may see Render's startup delay, so the app can appear offline for about a minute. Metrics and other in-memory counters reset on process restart. See [Render's documented spin-down behavior](https://render.com/docs/free).
+
+Turso's [current pricing page](https://turso.tech/pricing) lists a Free plan with 100 databases, 5 GB storage, 500 million rows read/month, 10 million rows written/month, 3 GB sync/month, and one-day point-in-time restore. Free databases are blocked after any single quota is exceeded, and deleted databases are not guaranteed recoverable. Recheck these terms before choosing it; this repository does not create a database or promise that any provider's free tier meets uptime, retention, backup, or usage needs. A single backend process needs no Redis. Multiple backend processes still require a shared broker for prompt event fan-out, while Turso remains the durable store. A Redis free tier is not a substitute for the database.
+
+This app currently retains every ball and fan-out event indefinitely, so remote storage grows without a bound and can eventually hit the free storage/write quota. Adding retention would change historical ball queries and replay availability; choose and test a retention/export policy before treating a continuous public demo as sustainable.
+
+The remote adapter uses the same parameterized SQLite-compatible SQL and transaction boundaries. Simulator schedule claims, match-state updates, deliveries, and replay-log inserts use one libSQL write transaction. In addition to table foreign keys, startup installs insert triggers because remote HTTP clients may not preserve SQLite's connection-scoped `PRAGMA foreign_keys` setting. The adapter has only been exercised against a mock client in this repository; a real Turso connection, database provisioning, authentication, quotas, and Render cold-start behavior remain untested.

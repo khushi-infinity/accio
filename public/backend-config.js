@@ -1,0 +1,1 @@
+globalThis.KRIKBUZZ_BACKEND_ORIGIN = '';

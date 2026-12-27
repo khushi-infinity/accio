@@ -3,19 +3,27 @@ import { readBall } from './store.js';
 
 const batch = 128;
 
-export function createFanout({ store, redisUrl, channel = 'krikbuzz:demo:v1', pollMs = 250, dispatch, metrics }) {
-  const highWater = () => store.get('SELECT COALESCE(MAX(id), 0) AS id FROM fanout').id;
-  let cursor = highWater();
+export async function createFanout({ store, redisUrl, channel = 'krikbuzz:demo:v1', pollMs = 250, dispatch, metrics }) {
+  const highWater = async (connection = store) =>
+    (await connection.get('SELECT COALESCE(MAX(id), 0) AS id FROM fanout')).id;
+  let cursor = await highWater();
   let closed = false;
+  let draining = false;
+  let drainRequested = false;
   let scheduled = false;
   let subscribed = false;
   let publisher;
   let subscriber;
 
-  function drain() {
+  async function drain() {
     if (closed) return;
+    if (draining) {
+      drainRequested = true;
+      return;
+    }
+    draining = true;
     try {
-      const rows = store.all(`SELECT fanout.id, fanout.payload AS event, balls.*
+      const rows = await store.all(`SELECT fanout.id, fanout.payload AS event, balls.*
         FROM fanout LEFT JOIN balls ON balls.seq=fanout.ball_seq WHERE fanout.id>? ORDER BY fanout.id LIMIT ?`, cursor, batch);
       for (const row of rows) {
         const event = row.seq ? readBall(row) : JSON.parse(row.event);
@@ -26,12 +34,18 @@ export function createFanout({ store, redisUrl, channel = 'krikbuzz:demo:v1', po
         scheduled = true;
         setImmediate(() => {
           scheduled = false;
-          drain();
+          void drain();
         });
       }
     } catch (error) {
       metrics.increment('fanout_errors_total');
       console.error('Fan-out log read failed', error.message);
+    } finally {
+      draining = false;
+      if (drainRequested) {
+        drainRequested = false;
+        setImmediate(() => { void drain(); });
+      }
     }
   }
 
@@ -49,29 +63,29 @@ export function createFanout({ store, redisUrl, channel = 'krikbuzz:demo:v1', po
     subscriber.on('reconnecting', () => { subscribed = false; });
     function onNotice() {
       metrics.increment('redis_notifications_total');
-      drain();
+      void drain();
     }
     subscriber.on('ready', () => {
       subscriber.subscribe(channel, onNotice).then(() => {
         subscribed = true;
-        drain();
+        void drain();
       }).catch(() => metrics.increment('redis_subscribe_errors_total'));
     });
     publisher.connect().catch(() => metrics.increment('redis_connect_errors_total'));
     subscriber.connect().catch(() => metrics.increment('redis_connect_errors_total'));
   }
 
-  const poll = setInterval(drain, pollMs).unref();
+  const poll = setInterval(() => { void drain(); }, pollMs).unref();
   return {
     highWater,
     ready: () => Boolean(publisher?.isReady && subscriber?.isReady && subscribed),
-    lag: () => highWater() - cursor,
-    append(event) {
-      if (event.type === 'ball') store.run('INSERT INTO fanout (ball_seq) VALUES (?)', event.seq);
-      else store.run('INSERT INTO fanout (payload) VALUES (?)', JSON.stringify(event));
+    async lag() { return await highWater() - cursor; },
+    async append(event, transaction = store) {
+      if (event.type === 'ball') await transaction.run('INSERT INTO fanout (ball_seq) VALUES (?)', event.seq);
+      else await transaction.run('INSERT INTO fanout (payload) VALUES (?)', JSON.stringify(event));
     },
-    notify() {
-      drain();
+    async notify() {
+      await drain();
       if (publisher?.isReady) publisher.publish(channel, 'commit').then(() => {
         metrics.increment('redis_published_total');
       }).catch(() => metrics.increment('redis_publish_errors_total'));

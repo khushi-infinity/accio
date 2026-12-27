@@ -24,8 +24,8 @@ const match = '/api/matches/demo';
 const signup = (app, name, extra = {}) => app.call('/api/auth/signup', {
   method: 'POST', data: { name, email: `${name}@example.com`, password: 'test-password-42', ...extra }
 });
-function listen(app, since = 0) {
-  const socket = new WebSocket(app.origin.replace('http:', 'ws:') + `/ws?matchId=demo&since=${since}`);
+function listen(app, since = 0, origin) {
+  const socket = new WebSocket(app.origin.replace('http:', 'ws:') + `/ws?matchId=demo&since=${since}`, origin ? { origin } : {});
   const events = [];
   socket.on('message', data => events.push({ ...JSON.parse(data), receivedAt: performance.now() }));
   function until(predicate, timeout = 800) {
@@ -48,6 +48,49 @@ function listen(app, since = 0) {
   }
   return { socket, events, until };
 }
+
+test('cross-origin HTTP and WebSocket access requires the configured frontend origin', async t => {
+  const frontendOrigin = 'https://frontend.example';
+  const app = await launch({ frontendOrigin });
+  t.after(() => app.close());
+
+  const allowed = await fetch(`${app.origin}/api/health`, { headers: { Origin: frontendOrigin } });
+  assert.equal(allowed.status, 200);
+  assert.equal(allowed.headers.get('access-control-allow-origin'), frontendOrigin);
+
+  const sameOrigin = await fetch(`${app.origin}/api/health`, { headers: { Origin: app.origin } });
+  assert.equal(sameOrigin.status, 200);
+  assert.equal(sameOrigin.headers.get('access-control-allow-origin'), app.origin);
+
+  const localConfig = await fetch(`${app.origin}/backend-config.js`);
+  assert.equal(await localConfig.text(), "globalThis.KRIKBUZZ_BACKEND_ORIGIN = '';\n");
+
+  const denied = await fetch(`${app.origin}/api/health`, { headers: { Origin: 'https://other.example' } });
+  assert.equal(denied.status, 403);
+  assert.equal(denied.headers.get('access-control-allow-origin'), null);
+
+  const preflight = await fetch(`${app.origin}/api/auth/login`, {
+    method: 'OPTIONS',
+    headers: {
+      Origin: frontendOrigin,
+      'Access-Control-Request-Method': 'POST',
+      'Access-Control-Request-Headers': 'authorization, content-type'
+    }
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), frontendOrigin);
+
+  const live = listen(app, 0, frontendOrigin);
+  t.after(() => live.socket.close());
+  await live.until(event => event.type === 'ready');
+
+  const rejected = new WebSocket(app.origin.replace('http:', 'ws:') + '/ws?matchId=demo&since=0', {
+    origin: 'https://other.example'
+  });
+  const [, response] = await once(rejected, 'unexpected-response');
+  assert.equal(response.statusCode, 403);
+  response.resume();
+});
 
 test('API contract, admin boundary, prediction locking, rounding, chat fan-out, and grounded ask', async t => {
   const app = await launch({ adminEmail: 'admin@example.com', adminPassword: 'stump-admin-42', random: () => 0.5 });
@@ -85,7 +128,7 @@ test('API contract, admin boundary, prediction locking, rounding, chat fan-out, 
   assert.equal(first.status, 200);
   assert.equal(first.data.ball.seq, 1);
   assert.equal((await pick(over, login.data.token)).status, 409);
-  for (let i = 0; i < 5; i++) app.deliver({ batRuns: 1 });
+  for (let i = 0; i < 5; i++) await app.deliver({ batRuns: 1 });
   const settled = await live.until(event => event.type === 'leaderboard');
   assert.deepEqual(settled.leaderboard.map(row => row.points), [10, 3]);
   assert.deepEqual((await app.call(`${match}/leaderboard`)).data.leaderboard, settled.leaderboard);
@@ -114,7 +157,7 @@ test('50 connected clients receive every live ball below 1 second and replay pre
   const timings = new Map();
   for (let seq = 1; seq <= 12; seq++) {
     timings.set(seq, performance.now());
-    app.deliver({ batRuns: 1 });
+    await app.deliver({ batRuns: 1 });
     await Promise.all(clients.map(client => client.until(event => event.type === 'ball' && event.seq === seq)));
   }
   let worst = 0;
@@ -126,11 +169,11 @@ test('50 connected clients receive every live ball below 1 second and replay pre
   assert.ok(worst < 1000, `worst delivery was ${worst} ms`);
   t.diagnostic(`600 deliveries; worst local fan-out ${worst.toFixed(1)} ms`);
   clients[0].socket.close();
-  for (let i = 0; i < 132; i++) app.deliver({ batRuns: 0 });
+  for (let i = 0; i < 132; i++) await app.deliver({ batRuns: 0 });
   const resumed = listen(app, 12);
-  app.deliver({ batRuns: 1 });
+  await app.deliver({ batRuns: 1 });
   await resumed.until(event => event.type === 'ready');
-  app.deliver({ batRuns: 2 });
+  await app.deliver({ batRuns: 2 });
   await resumed.until(event => event.type === 'ball' && event.seq === 146);
   assert.deepEqual(resumed.events.filter(event => event.type === 'ball').map(ball => ball.seq), Array.from({ length: 134 }, (_, index) => index + 13));
   const index = resumed.events.findIndex(event => event.type === 'ready');
@@ -158,14 +201,14 @@ test('restart preserves login token, predictions, chat and match progression', a
     const { token } = (await signup(app, 'Riya')).data;
     await app.call(`${match}/predictions`, { method: 'POST', token, data: { innings: 1, over: 1, bucket: '6-10' } });
     await app.call(`${match}/chat`, { method: 'POST', token, data: { text: 'Hello from Mumbai' } });
-    app.deliver({ batRuns: 4 });
+    await app.deliver({ batRuns: 4 });
     await app.close();
     app = await launch({ dbPath });
     assert.equal((await app.call('/api/auth/me', { token })).data.user.name, 'Riya');
     assert.equal((await app.call(`${match}/predictions`, { token })).data.predictions[0].bucket, '6-10');
     assert.equal((await app.call(`${match}/chat`)).data.messages[0].text, 'Hello from Mumbai');
     assert.equal((await app.call(`${match}/balls`)).data.balls[0].runs, 4);
-    assert.equal(app.deliver({ batRuns: 2 }).seq, 2);
+    assert.equal((await app.deliver({ batRuns: 2 })).seq, 2);
   } finally {
     await app?.close();
     await rm(directory, { recursive: true, force: true });
@@ -183,7 +226,7 @@ test('delayed model commentary never delays the ball and is stored for replay', 
   t.after(() => app.close());
   const client = listen(app);
   await client.until(event => event.type === 'ready');
-  app.deliver({ batRuns: 4 });
+  await app.deliver({ batRuns: 4 });
   const ball = await client.until(event => event.type === 'ball');
   assert.equal(ball.commentarySource, null);
   resolveProvider(Response.json({ choices: [{ message: { content: '2' } }] }));
@@ -210,7 +253,7 @@ test('transient commentary failure persists a retry without intercepting live de
     app = await launch({ dbPath, ai });
     const client = listen(app);
     await client.until(event => event.type === 'ready');
-    app.deliver({ batRuns: 4 });
+    await app.deliver({ batRuns: 4 });
     const delivery = await client.until(event => event.type === 'ball');
     assert.match(delivery.commentary, /Mitchell Starc to Rohit Sharma/);
     assert.equal(delivery.commentarySource, null);

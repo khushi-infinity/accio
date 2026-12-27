@@ -28,21 +28,21 @@ export function createAuth(store) {
     if (name.length < 1 || name.length > 50 || /[\x00-\x1f\x7f]/.test(name)) throw fault(400, 'Enter a name between 1 and 50 characters.');
     const user = { id: randomUUID(), email, name, role };
     const hash = await hashPassword(password);
-    const result = store.run('INSERT OR IGNORE INTO users VALUES (?, ?, ?, ?, ?)', user.id, email, name, hash, role);
+    const result = await store.run('INSERT OR IGNORE INTO users VALUES (?, ?, ?, ?, ?)', user.id, email, name, hash, role);
     if (!result.changes) throw fault(409, 'An account already uses this email.');
     return user;
   }
 
-  function issue(user) {
+  async function issue(user) {
     const token = randomBytes(32).toString('base64url');
-    store.run('DELETE FROM sessions WHERE expires <= ?', Date.now());
-    store.run('INSERT INTO sessions VALUES (?, ?, ?)', digest(token), user.id, Date.now() + sessionLifetime);
+    await store.run('DELETE FROM sessions WHERE expires <= ?', Date.now());
+    await store.run('INSERT INTO sessions VALUES (?, ?, ?)', digest(token), user.id, Date.now() + sessionLifetime);
     return { token, user: publicUser(user) };
   }
 
-  function viewer(request, required = false) {
+  async function viewer(request, required = false) {
     const token = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(request.headers.authorization ?? '')?.[1];
-    const user = token && store.get('SELECT users.* FROM sessions JOIN users ON users.id = sessions.user_id WHERE token = ? AND expires > ?', digest(token), Date.now());
+    const user = token && await store.get('SELECT users.* FROM sessions JOIN users ON users.id = sessions.user_id WHERE token = ? AND expires > ?', digest(token), Date.now());
     if (!user && required) throw fault(401, 'Sign in to continue.');
     return user ? publicUser(user) : null;
   }
@@ -52,25 +52,25 @@ export function createAuth(store) {
     async signup(data) { return issue(await createUser(data, 'fan')); },
     async login({ email, password }) {
       if (!validPassword(password)) throw fault(401, 'Email or password is incorrect.');
-      const user = store.get('SELECT * FROM users WHERE email = ?', normalizeEmail(email));
+      const user = await store.get('SELECT * FROM users WHERE email = ?', normalizeEmail(email));
       const saved = user?.password ?? dummyHash;
       const hash = await hashPassword(password, saved.split(':')[0]);
       if (!timingSafeEqual(Buffer.from(saved), Buffer.from(hash)) || !user) throw fault(401, 'Email or password is incorrect.');
       return issue(user);
     },
-    logout(request) {
+    async logout(request) {
       const token = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(request.headers.authorization ?? '')?.[1];
-      if (token) store.run('DELETE FROM sessions WHERE token = ?', digest(token));
+      if (token) await store.run('DELETE FROM sessions WHERE token = ?', digest(token));
     },
     async bootstrap(email, password) {
       if (!email && !password) return;
       if (!email || !password) throw new Error('Set both ADMIN_EMAIL and ADMIN_PASSWORD.');
-      const existing = store.get('SELECT role FROM users WHERE email = ?', normalizeEmail(email));
+      const existing = await store.get('SELECT role FROM users WHERE email = ?', normalizeEmail(email));
       if (existing?.role === 'admin') return;
       if (existing) throw new Error('ADMIN_EMAIL already belongs to a fan. Choose a different address.');
       try { await createUser({ email, password, name: 'Match Admin' }, 'admin'); }
       catch (error) {
-        if (error.status !== 409 || store.get('SELECT role FROM users WHERE email = ?', normalizeEmail(email))?.role !== 'admin') throw error;
+        if (error.status !== 409 || (await store.get('SELECT role FROM users WHERE email = ?', normalizeEmail(email)))?.role !== 'admin') throw error;
       }
     }
   };
